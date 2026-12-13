@@ -1622,6 +1622,19 @@ def get_direct_chat_by_contact(sender_phone_number: str) -> Optional[Chat]:
 # not the cause, and guessed an app-version problem. WhatsApp limits repeated linking
 # attempts (threshold and duration undocumented), so the server spells out the rules.
 
+# Why this exists: on 3 Nov 2026 an agent showed a colleague the QR and ended its turn; her next
+# message asked for an email, the agent did the email and nobody ever checked the link. She stayed
+# unlinked for 6 weeks. The agent cannot wait for the scan in the same turn (the image only reaches
+# the user in the final message), so the follow-up rides on the next turn, whatever it is about.
+PAIRING_FOLLOW_UP = (
+    "Linking is not finished when the QR or code is on screen. End that reply by asking the user to "
+    "write \"gata\" (done) or what the phone shows. In your NEXT turn in this conversation, whatever "
+    "the user asks (even something unrelated, like an email), first call connection status once and "
+    "tell them in one line whether WhatsApp is linked; if it is not, say what the status hint says and "
+    "the next step; then do what they asked. Do not create a new QR or code unless they want to try "
+    "again. If status cannot be read, say the result is unknown, not that it failed."
+)
+
 PAIR_PHONE_STEPS = (
     "On the phone: WhatsApp > Settings > Linked devices > Link a device > "
     "\"Link with phone number instead\", then type the code."
@@ -1641,7 +1654,8 @@ PAIR_GUIDANCE = (
     "After 2 failed codes in a row, stop: ask the user to check that WhatsApp is up to date and that "
     "the phone does not already have 4 linked devices, and suggest a pause of a few hours before the "
     "next try (WhatsApp may block linking for a while after repeated attempts). If it still fails after the pause, tell them to "
-    "contact whoever set up this agent, with the times of the attempts."
+    "contact whoever set up this agent, with the times of the attempts. "
+    + PAIRING_FOLLOW_UP
 )
 
 # Old bridges (before the reuse contract) issue a NEW code on every pair call.
@@ -1654,7 +1668,8 @@ PAIR_GUIDANCE_OLD_BRIDGE = (
     "After 2 failed codes in a row, stop: ask the user to check that WhatsApp is up to date and that "
     "the phone does not already have 4 linked devices, and suggest a pause of a few hours before the "
     "next try (WhatsApp may block linking for a while after repeated attempts). If it still fails after the pause, tell them to "
-    "contact whoever set up this agent, with the times of the attempts."
+    "contact whoever set up this agent, with the times of the attempts. "
+    + PAIRING_FOLLOW_UP
 )
 
 PAIR_STOP_WARNING = (
@@ -1760,8 +1775,12 @@ QR_GUIDANCE = (
     "The QR changes: the first one lasts about 60 s, the next ones about 20 s. If they did not "
     "manage in time, call action='qr' again and show the new image: that is safe, unlike pairing "
     "codes it breaks nothing and does not use up code attempts. "
-    "After they scan, call connection status until logged_in is true. "
-    "A QR replaces any pairing code that was active."
+    "After they write that they scanned, check connection status a few times, about 10 s apart, for at "
+    "most a minute, then tell them the result: linked, not linked (with the status hint), or unknown. "
+    "If the phone says \"Can't link new devices right now\", WhatsApp is not allowing a new link on that "
+    "account for now: it is not the user's fault; offer to try again later (hours, sometimes only the next day), once, not in a loop. "
+    "A QR replaces any pairing code that was active. "
+    + PAIRING_FOLLOW_UP
 )
 
 QR_OLD_BRIDGE_MESSAGE = (
@@ -1785,7 +1804,8 @@ def _pairing_reached_bridge(pairing: Any) -> bool:
         return False
     if "phone_reached_bridge" in pairing:
         return bool(pairing.get("phone_reached_bridge"))
-    return "notification received" in str(pairing.get("last_event") or "")
+    # Exact match: "passkey notification received" is a different event and proves nothing about a code.
+    return str(pairing.get("last_event") or "").strip() == "notification received"
 
 
 def _note_pairing_event(status: Dict[str, Any]) -> None:
@@ -1833,16 +1853,81 @@ def qr() -> Dict[str, Any]:
     return out
 
 
+_ASK_PHONE = (
+    "Ask the user what the phone showed. If it said \"Can't link new devices right now\", WhatsApp is "
+    "not allowing a new link on that account for now: try again later (hours, sometimes only the next day), once, not in a loop."
+)
+
+
+def _ago(pairing: Dict[str, Any]) -> str:
+    age = pairing.get("last_event_age_sec")
+    if isinstance(age, (int, float)) and age >= 60:
+        return f" about {int(age) // 60} min ago"
+    return ""
+
+
+def _pairing_outcome_hint(pairing: Dict[str, Any], include_closed_window: bool = True) -> Optional[str]:
+    """What the last linking attempt ended in, in words the agent can pass on.
+
+    Only what pairing.go actually records in last_event; the wording stays within what that
+    proves (a closed socket does not prove an expired or a refused QR). Raw event text is not
+    copied into the hint."""
+    ev = str(pairing.get("last_event") or "").lower()
+    if not ev:
+        return None
+    ago = _ago(pairing)
+    # Only the passkey events that end the attempt; "passkey notification received" is just a message
+    # and an automatic confirmation can still succeed after it (pairing.go PairPasskeyConfirmation).
+    stopped = ("client outdated", "temporary ban", "connect failure", "passkey required",
+               "passkey confirmation required", "passkey confirmation failed", "passkey error")
+    if any(k in ev for k in stopped):
+        return (
+            f"The last linking attempt{ago} was stopped by WhatsApp or by this bridge, not by the user. "
+            "The user cannot fix it: tell them plainly and send them to whoever set up this agent, with "
+            "the time of the attempt. Do not retry in a loop."
+        )
+    if ev.startswith("pair error"):
+        return (
+            f"The last linking attempt{ago} hit an error at the last step; status does not say why and it "
+            "is not the user's fault. " + _ASK_PHONE + " One new try with action='qr' is fine; if it fails "
+            "again, send them to whoever set up this agent, with the times."
+        )
+    if "qr scanned without multidevice" in ev:
+        return "The QR was scanned by a WhatsApp without linked-devices support: the user should update WhatsApp, then try qr again."
+    if ev == "pair success":
+        return (
+            "The bridge saw a successful link, but status does not show the device as linked. Check status "
+            "once more; if logged_in is still false, tell the user the result is unclear. Do not call reconnect."
+        )
+    if include_closed_window and (ev.startswith("login socket closed by server")
+                                  or ev.startswith("login socket lost") or ev == "logged out"
+                                  or ev.startswith("login socket closed by bridge (logged out)")):
+        return (f"The linking window closed{ago} without a link. Status cannot tell whether the QR was scanned, "
+                "expired or was refused, so do not say which. " + _ASK_PHONE)
+    return None
+
+
 def _status_hint(status: Dict[str, Any]) -> Optional[str]:
     if status.get("logged_in"):
         return None
     pairing = status.get("pairing")
     if isinstance(pairing, dict):
+        # An explicit problem wins over everything else, even while a QR is on screen (the bridge
+        # keeps state=qr_shown after a passkey request or a scan without multi-device).
+        explicit = _pairing_outcome_hint(pairing, include_closed_window=False)
+        if explicit:
+            return explicit
         if pairing.get("state") == "qr_shown":
             return (
                 "A QR is on screen. Wait for the user to scan it and check status again; if it expired "
                 "(qr_expires_in_sec near 0) call qr again, that is safe."
             )
+        # A plain closed window does not beat the code-to-QR advice below: after a code that
+        # reached the bridge, the next step is still QR.
+        if not _pairing_reached_bridge(pairing):
+            closed = _pairing_outcome_hint(pairing)
+            if closed:
+                return closed
         if _pairing_reached_bridge(pairing):
             return (
                 "The phone reached this bridge with the code. If the phone then said \"Couldn't link device\", "
@@ -1860,20 +1945,26 @@ def _status_hint(status: Dict[str, Any]) -> Optional[str]:
     )
 
 
+_UNKNOWN_HINT = (
+    "The bridge could not be read, so the link state is UNKNOWN: do not tell the user that linking failed "
+    "and do not start a new QR or code. Wait about a minute and check status once more."
+)
+
+
 # Note: ValueError is caught BEFORE RequestException on purpose - requests' JSONDecodeError
 # subclasses both, so a non-JSON answer would otherwise read as "Bridge unreachable".
 def connection_status() -> Dict[str, Any]:
     try:
         response = _http.get(f"{WHATSAPP_API_BASE_URL}/status", timeout=5)
         if response.status_code != 200:
-            return {"connected": False, "logged_in": False, "error": f"HTTP {response.status_code}"}
+            return {"connected": False, "logged_in": False, "error": f"HTTP {response.status_code}", "hint": _UNKNOWN_HINT}
         data = response.json()
     except ValueError:
-        return {"connected": False, "logged_in": False, "error": "Unexpected bridge response (not JSON)"}
+        return {"connected": False, "logged_in": False, "error": "Unexpected bridge response (not JSON)", "hint": _UNKNOWN_HINT}
     except requests.RequestException as e:
-        return {"connected": False, "logged_in": False, "error": f"Bridge unreachable: {e}"}
+        return {"connected": False, "logged_in": False, "error": f"Bridge unreachable: {e}", "hint": _UNKNOWN_HINT}
     if not isinstance(data, dict):
-        return {"connected": False, "logged_in": False, "error": "Unexpected bridge response"}
+        return {"connected": False, "logged_in": False, "error": "Unexpected bridge response", "hint": _UNKNOWN_HINT}
     # The "pairing" object (new bridges, only while not linked) is passed through as is.
     _note_pairing_event(data)
     hint = _status_hint(data)

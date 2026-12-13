@@ -492,9 +492,10 @@ def connection(action: str = "status", phone: Optional[str] = None) -> Dict[str,
     Call status first whenever another WhatsApp tool fails or returns nothing unexpected.
     Recovery:
     - connected=false, logged_in=true: the link exists but the connection dropped -> "reconnect".
-    - logged_in=false: WhatsApp unlinked this device (removed from the phone, phone offline
-      for many days, or session expired). The old link is gone; nothing to reconnect. Tell the
-      user plainly and link again: "qr" if they are at a screen (recommended), else "pair".
+    - logged_in=false (and no "error"): this device is not linked. Either it was never linked, or
+      WhatsApp unlinked it (removed from the phone, phone offline for many days, session expired).
+      Nothing to reconnect. Read the "hint", tell the user plainly and link: "qr" if they are at a
+      screen (recommended), else "pair". A status with "error" means the state is unknown.
     - "pair" answers "restarting" or the bridge is unreachable: it restarts itself after a
       logout; wait about a minute and try again.
 
@@ -505,7 +506,8 @@ def connection(action: str = "status", phone: Optional[str] = None) -> Dict[str,
     - Show the image as markdown with the absolute path: ![QR](<image_path>). Never paste the
       QR as text (it carries linking keys and conversations are kept). Phone: Linked devices > Link a device, scan
       (NOT "Link with phone number instead"). The QR rotates (~60 s, then ~20 s): calling
-      "qr" again is safe. After the scan, check "status" until logged_in = true.
+      "qr" again is safe. After the user says they scanned, check "status" a few times (about 10 s
+      apart, at most a minute) and tell them the result: linked, not linked (with the hint), or unknown.
     - A bridge without QR answers "no QR linking": use "pair" then.
 
     Pairing rules for codes (WhatsApp may block linking for a while after repeated attempts):
@@ -520,6 +522,11 @@ def connection(action: str = "status", phone: Optional[str] = None) -> Dict[str,
     - If the phone said "Couldn't link device" and status shows pairing.phone_reached_bridge
       = true (older bridges: last_event "notification received"), do not try a second code: use "qr".
     - Follow the "guidance" and "warning" fields of the pair and qr answers.
+
+    After showing a QR or a code, linking is not finished: in your NEXT turn, whatever the user
+    asks (even something unrelated), first call "status" once and tell them in one line whether
+    WhatsApp is linked (and, if not, what the hint says), then do their request. A status with
+    "error" means the state is unknown, not that linking failed.
 
     Args:
         action: "status" (default) to check (includes "pairing" while not linked),
