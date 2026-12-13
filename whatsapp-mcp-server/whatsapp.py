@@ -1875,7 +1875,11 @@ def _pairing_outcome_hint(pairing: Dict[str, Any], include_closed_window: bool =
     if not ev:
         return None
     ago = _ago(pairing)
-    if any(k in ev for k in ("client outdated", "temporary ban", "connect failure", "passkey")):
+    # Only the passkey events that end the attempt; "passkey notification received" is just a message
+    # and an automatic confirmation can still succeed after it (pairing.go PairPasskeyConfirmation).
+    stopped = ("client outdated", "temporary ban", "connect failure", "passkey required",
+               "passkey confirmation required", "passkey confirmation failed", "passkey error")
+    if any(k in ev for k in stopped):
         return (
             f"The last linking attempt{ago} was stopped by WhatsApp or by this bridge, not by the user. "
             "The user cannot fix it: tell them plainly and send them to whoever set up this agent, with "
@@ -1895,7 +1899,8 @@ def _pairing_outcome_hint(pairing: Dict[str, Any], include_closed_window: bool =
             "once more; if logged_in is still false, tell the user the result is unclear. Do not call reconnect."
         )
     if include_closed_window and (ev.startswith("login socket closed by server")
-                                  or ev.startswith("login socket lost") or ev == "logged out"):
+                                  or ev.startswith("login socket lost") or ev == "logged out"
+                                  or ev.startswith("login socket closed by bridge (logged out)")):
         return (f"The linking window closed{ago} without a link. Status cannot tell whether the QR was scanned, "
                 "expired or was refused, so do not say which. " + _ASK_PHONE)
     return None
@@ -1906,16 +1911,22 @@ def _status_hint(status: Dict[str, Any]) -> Optional[str]:
         return None
     pairing = status.get("pairing")
     if isinstance(pairing, dict):
+        # An explicit problem wins over everything else, even while a QR is on screen (the bridge
+        # keeps state=qr_shown after a passkey request or a scan without multi-device).
+        explicit = _pairing_outcome_hint(pairing, include_closed_window=False)
+        if explicit:
+            return explicit
         if pairing.get("state") == "qr_shown":
             return (
                 "A QR is on screen. Wait for the user to scan it and check status again; if it expired "
                 "(qr_expires_in_sec near 0) call qr again, that is safe."
             )
-        # An explicit error ending the last attempt wins over the code-to-QR advice below; a plain
-        # closed window does not (after a code that reached the bridge, the next step is still QR).
-        outcome = _pairing_outcome_hint(pairing, include_closed_window=not _pairing_reached_bridge(pairing))
-        if outcome:
-            return outcome
+        # A plain closed window does not beat the code-to-QR advice below: after a code that
+        # reached the bridge, the next step is still QR.
+        if not _pairing_reached_bridge(pairing):
+            closed = _pairing_outcome_hint(pairing)
+            if closed:
+                return closed
         if _pairing_reached_bridge(pairing):
             return (
                 "The phone reached this bridge with the code. If the phone then said \"Couldn't link device\", "

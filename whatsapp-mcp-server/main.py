@@ -492,9 +492,10 @@ def connection(action: str = "status", phone: Optional[str] = None) -> Dict[str,
     Call status first whenever another WhatsApp tool fails or returns nothing unexpected.
     Recovery:
     - connected=false, logged_in=true: the link exists but the connection dropped -> "reconnect".
-    - logged_in=false: WhatsApp unlinked this device (removed from the phone, phone offline
-      for many days, or session expired). The old link is gone; nothing to reconnect. Tell the
-      user plainly and link again: "qr" if they are at a screen (recommended), else "pair".
+    - logged_in=false (and no "error"): this device is not linked. Either it was never linked, or
+      WhatsApp unlinked it (removed from the phone, phone offline for many days, session expired).
+      Nothing to reconnect. Read the "hint", tell the user plainly and link: "qr" if they are at a
+      screen (recommended), else "pair". A status with "error" means the state is unknown.
     - "pair" answers "restarting" or the bridge is unreachable: it restarts itself after a
       logout; wait about a minute and try again.
 

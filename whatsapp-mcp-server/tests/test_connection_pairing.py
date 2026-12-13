@@ -380,6 +380,21 @@ class PairingTests(unittest.TestCase):
         self.assertIn("error", out)
         self.assertIn("UNKNOWN", out["hint"])
         self.assertIn("do not tell the user that linking failed", out["hint"])
+    def test_explicit_problem_wins_while_qr_is_on_screen(self):
+        for ev in ("passkey required (unsupported)", "qr scanned without multidevice",
+                   "passkey error: something"):
+            hint = self._status_with_event(ev, age=10, state="qr_shown")
+            self.assertNotIn("A QR is on screen", hint, ev)
+
+    def test_passkey_notification_alone_is_not_a_stop(self):
+        hint = self._status_with_event("passkey notification received", age=5, state="code_issued",
+                                       phone_reached_bridge=False)
+        self.assertNotIn("not by the user", hint)
+        self.assertIn("show the code you already gave", hint)
+
+    def test_logged_out_close_reason_reads_like_a_closed_window(self):
+        hint = self._status_with_event("login socket closed by bridge (logged out) after 12s")
+        self.assertIn("linking window closed", hint)
 
 if __name__ == "__main__":
     unittest.main()
