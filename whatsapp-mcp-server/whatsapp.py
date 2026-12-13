@@ -1778,7 +1778,7 @@ QR_GUIDANCE = (
     "After they write that they scanned, check connection status a few times, about 10 s apart, for at "
     "most a minute, then tell them the result: linked, not linked (with the status hint), or unknown. "
     "If the phone says \"Can't link new devices right now\", WhatsApp is not allowing a new link on that "
-    "account for now: it is not the user's fault; offer to try again later (a few hours), not in a loop. "
+    "account for now: it is not the user's fault; offer to try again later (hours, sometimes only the next day), once, not in a loop. "
     "A QR replaces any pairing code that was active. "
     + PAIRING_FOLLOW_UP
 )
@@ -1804,7 +1804,8 @@ def _pairing_reached_bridge(pairing: Any) -> bool:
         return False
     if "phone_reached_bridge" in pairing:
         return bool(pairing.get("phone_reached_bridge"))
-    return "notification received" in str(pairing.get("last_event") or "")
+    # Exact match: "passkey notification received" is a different event and proves nothing about a code.
+    return str(pairing.get("last_event") or "").strip() == "notification received"
 
 
 def _note_pairing_event(status: Dict[str, Any]) -> None:
@@ -1854,7 +1855,7 @@ def qr() -> Dict[str, Any]:
 
 _ASK_PHONE = (
     "Ask the user what the phone showed. If it said \"Can't link new devices right now\", WhatsApp is "
-    "not allowing a new link on that account for now: try again later (a few hours), not in a loop."
+    "not allowing a new link on that account for now: try again later (hours, sometimes only the next day), once, not in a loop."
 )
 
 

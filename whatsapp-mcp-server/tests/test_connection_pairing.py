@@ -395,6 +395,19 @@ class PairingTests(unittest.TestCase):
     def test_logged_out_close_reason_reads_like_a_closed_window(self):
         hint = self._status_with_event("login socket closed by bridge (logged out) after 12s")
         self.assertIn("linking window closed", hint)
+    def test_old_bridge_passkey_notification_is_not_code_progress(self):
+        # old bridge: no phone_reached_bridge field, only last_event
+        self.bridge.responses["/api/status"] = (200, {
+            "connected": True, "logged_in": False, "own_jid": "",
+            "pairing": {"state": "code_issued", "last_event": "passkey notification received", "last_event_age_sec": 3},
+        })
+        hint = whatsapp.connection_status()["hint"]
+        self.assertNotIn("reached this bridge", hint)
+        self.assertFalse(whatsapp._phone_reached_bridge)
+        self.bridge.responses["/api/pair"] = (200, {
+            "success": True, "code": "WXYZ-1234", "reused": False, "age_sec": 0, "expires_in_sec": 160,
+        })
+        self.assertNotIn("still failed", whatsapp.pair("40700000000").get("warning", ""))
 
 if __name__ == "__main__":
     unittest.main()
