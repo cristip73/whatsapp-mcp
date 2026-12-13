@@ -630,6 +630,9 @@ func sendWhatsAppMessage(client *whatsmeow.Client, messageStore *MessageStore, r
 				FileEncSHA256: resp.FileEncSHA256,
 				FileSHA256:    resp.FileSHA256,
 				FileLength:    &resp.FileLength,
+				// Per-64KB MACs that let the receiver start playing before the whole file
+				// is downloaded. whatsmeow computes it for MediaVideo uploads (since #1303).
+				StreamingSidecar: resp.StreamingSidecar,
 			}
 			if isGif && gifMeta.Width > 0 {
 				msg.VideoMessage.Width = proto.Uint32(gifMeta.Width)
@@ -3090,6 +3093,11 @@ func main() {
 		logger.Errorf("Failed to create WhatsApp client")
 		return
 	}
+	// Ask the phone for messages this device could not get or decrypt. Until whatsmeow
+	// 494ae5d (23 Nov 2026) "unavailable" messages were requested no matter what; now both
+	// that and the delayed request after a failed decrypt need this switch. The answer comes
+	// back as a normal events.Message and is stored by handleMessage.
+	client.AutomaticMessageRerequestFromPhone = true
 
 	// Initialize message store
 	messageStore, err := NewMessageStore(globalAbsStoragePath)
