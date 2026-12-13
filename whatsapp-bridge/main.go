@@ -13,7 +13,7 @@ import (
 	"fmt"
 	"image"
 	"image/draw"
-	_ "image/gif" // Allow decoding GIFs
+	"image/gif"
 	"image/jpeg"
 	_ "image/png" // Allow decoding PNGs
 	"math"
@@ -21,6 +21,7 @@ import (
 	"net"
 	"net/http"
 	"os"
+	"os/exec"
 	"os/signal"
 	"path/filepath"
 	"reflect"
@@ -351,6 +352,83 @@ type SendMessageRequest struct {
 	MediaPath string `json:"media_path,omitempty"`
 }
 
+// gifInfo is what WhatsApp shows before a GIF is downloaded: size, length and a
+// small first-frame JPEG (72 px on the long side, like mautrix-whatsapp). Without
+// the thumbnail the bubble stays blank until the video arrives.
+type gifInfo struct {
+	Width, Height, Seconds uint32
+	Thumbnail              []byte
+}
+
+func readGifMeta(gifPath string) gifInfo {
+	var info gifInfo
+	f, err := os.Open(gifPath)
+	if err != nil {
+		return info
+	}
+	defer f.Close()
+	g, err := gif.DecodeAll(f)
+	if err != nil || len(g.Image) == 0 {
+		return info
+	}
+	info.Width = uint32(g.Config.Width)
+	info.Height = uint32(g.Config.Height)
+	total := 0
+	for _, d := range g.Delay {
+		total += d // hundredths of a second
+	}
+	info.Seconds = uint32((total + 99) / 100)
+	first := image.NewRGBA(image.Rect(0, 0, g.Config.Width, g.Config.Height))
+	draw.Draw(first, first.Bounds(), g.Image[0], g.Image[0].Bounds().Min, draw.Over)
+	var tw, th uint
+	if g.Config.Width >= g.Config.Height {
+		tw = 72
+	} else {
+		th = 72
+	}
+	thumb := resize.Resize(tw, th, first, resize.Lanczos3)
+	var buf bytes.Buffer
+	if jpeg.Encode(&buf, thumb, &jpeg.Options{Quality: 80}) == nil {
+		info.Thumbnail = buf.Bytes()
+	}
+	return info
+}
+
+// gifToMP4 converts a GIF to a small H.264 MP4 that WhatsApp accepts as a GIF
+// (even dimensions, yuv420p, no audio). ffmpeg is looked up by absolute path first
+// because launchd gives the bridge a minimal PATH.
+func gifToMP4(gifPath string) (string, error) {
+	ffmpeg := ""
+	for _, c := range []string{"/opt/homebrew/bin/ffmpeg", "/usr/local/bin/ffmpeg"} {
+		if _, err := os.Stat(c); err == nil {
+			ffmpeg = c
+			break
+		}
+	}
+	if ffmpeg == "" {
+		p, err := exec.LookPath("ffmpeg")
+		if err != nil {
+			return "", fmt.Errorf("ffmpeg not found")
+		}
+		ffmpeg = p
+	}
+	out, err := os.CreateTemp("", "wa-gif-*.mp4")
+	if err != nil {
+		return "", err
+	}
+	outPath := out.Name()
+	out.Close()
+	cmd := exec.Command(ffmpeg, "-v", "error", "-y", "-i", gifPath,
+		"-movflags", "+faststart", "-pix_fmt", "yuv420p",
+		"-vf", "scale=trunc(iw/2)*2:trunc(ih/2)*2",
+		"-c:v", "libx264", "-profile:v", "baseline", "-level", "3.1", "-crf", "20", "-an", outPath)
+	if b, err := cmd.CombinedOutput(); err != nil {
+		os.Remove(outPath)
+		return "", fmt.Errorf("%v: %s", err, strings.TrimSpace(string(b)))
+	}
+	return outPath, nil
+}
+
 // Function to send a WhatsApp message
 func sendWhatsAppMessage(client *whatsmeow.Client, messageStore *MessageStore, recipient string, message string, mediaPath string) (bool, string) {
 	if !client.IsConnected() {
@@ -381,7 +459,23 @@ func sendWhatsAppMessage(client *whatsmeow.Client, messageStore *MessageStore, r
 	msg := &waProto.Message{}
 
 	// Check if we have media to send
+	isGif := false
+	var gifMeta gifInfo
 	if mediaPath != "" {
+		// A .gif goes out the way WhatsApp's own GIFs do: an MP4 with gifPlayback,
+		// which plays muted and loops in the chat. Sent as an image it would stay still.
+		if strings.EqualFold(filepath.Ext(mediaPath), ".gif") {
+			gifMeta = readGifMeta(mediaPath)
+			mp4Path, convErr := gifToMP4(mediaPath)
+			if convErr != nil {
+				fmt.Printf("GIF to MP4 failed, sending as image: %v\n", convErr)
+			} else {
+				defer os.Remove(mp4Path)
+				mediaPath = mp4Path
+				isGif = true
+			}
+		}
+
 		// Read media file
 		mediaData, err := os.ReadFile(mediaPath)
 		if err != nil {
@@ -528,6 +622,7 @@ func sendWhatsAppMessage(client *whatsmeow.Client, messageStore *MessageStore, r
 		case whatsmeow.MediaVideo:
 			msg.VideoMessage = &waProto.VideoMessage{
 				Caption:       proto.String(message),
+				GifPlayback:   proto.Bool(isGif),
 				Mimetype:      proto.String(mimeType),
 				URL:           &resp.URL,
 				DirectPath:    &resp.DirectPath,
@@ -535,6 +630,13 @@ func sendWhatsAppMessage(client *whatsmeow.Client, messageStore *MessageStore, r
 				FileEncSHA256: resp.FileEncSHA256,
 				FileSHA256:    resp.FileSHA256,
 				FileLength:    &resp.FileLength,
+			}
+			if isGif && gifMeta.Width > 0 {
+				msg.VideoMessage.Width = proto.Uint32(gifMeta.Width)
+				msg.VideoMessage.Height = proto.Uint32(gifMeta.Height)
+				msg.VideoMessage.Seconds = proto.Uint32(gifMeta.Seconds)
+				msg.VideoMessage.JPEGThumbnail = gifMeta.Thumbnail
+				msg.VideoMessage.GifAttribution = waProto.VideoMessage_NONE.Enum()
 			}
 		case whatsmeow.MediaDocument:
 			msg.DocumentMessage = &waProto.DocumentMessage{
