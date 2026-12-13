@@ -196,7 +196,7 @@ class PairingTests(unittest.TestCase):
         self.assertIn("absolute path", out["guidance"])
         self.assertIn("Never paste the QR as text", out["guidance"])
         self.assertIn("call action='qr' again", out["guidance"])
-        self.assertIn("logged_in", out["guidance"])
+        self.assertIn("tell them the result", out["guidance"])
         self.assertIn("Do NOT choose", out["phone_steps"])
         method, path, _ = self.bridge.requests[-1]
         self.assertEqual((method, path), ("POST", "/api/qr"))
@@ -312,6 +312,74 @@ class PairingTests(unittest.TestCase):
         self.bridge.responses["/api/reconnect"] = (200, {"success": True, "message": "already connected"})
         self.assertEqual(whatsapp.reconnect(), {"success": True, "message": "already connected"})
 
+
+    # --- follow-up after a QR or code (3 Nov 2026: QR shown, never checked) ---
+
+    def _status_with_event(self, event, age=1200, state="idle", **extra):
+        pairing = {"state": state, "last_event": event, "last_event_age_sec": age}
+        pairing.update(extra)
+        self.bridge.responses["/api/status"] = (200, {
+            "connected": False, "logged_in": False, "own_jid": "", "pairing": pairing,
+        })
+        return whatsapp.connection_status()["hint"]
+
+    def test_follow_up_rule_is_in_every_guidance(self):
+        for text in (whatsapp.QR_GUIDANCE, whatsapp.PAIR_GUIDANCE, whatsapp.PAIR_GUIDANCE_OLD_BRIDGE):
+            self.assertIn(whatsapp.PAIRING_FOLLOW_UP, text)
+        self.assertIn("NEXT turn", whatsapp.PAIRING_FOLLOW_UP)
+        self.assertIn("unrelated", whatsapp.PAIRING_FOLLOW_UP)
+        self.assertNotIn("until logged_in is true", whatsapp.QR_GUIDANCE)
+
+    def test_closed_by_server_asks_the_phone_and_claims_no_cause(self):
+        hint = self._status_with_event("login socket closed by server after 162s", age=1200)
+        self.assertIn("about 20 min ago", hint)
+        self.assertIn("cannot tell whether the QR was scanned", hint)
+        self.assertIn("do not say which", hint)
+        self.assertIn("Can't link new devices right now", hint)
+
+    def test_socket_lost_silently_reads_like_a_closed_window(self):
+        hint = self._status_with_event("login socket lost without a close event after 90s", age=30)
+        self.assertIn("linking window closed without a link", hint)
+
+    def test_ban_kept_in_the_close_reason_sends_to_setup_owner(self):
+        hint = self._status_with_event("login socket closed by bridge (temporary ban) after 40s")
+        self.assertIn("not by the user", hint)
+        self.assertIn("whoever set up this agent", hint)
+
+    def test_passkey_and_outdated_send_to_setup_owner(self):
+        for ev in ("passkey required (unsupported)", "login socket closed by bridge (client outdated) after 5s",
+                   "login socket closed by bridge (connect failure) after 5s"):
+            self.assertIn("whoever set up this agent", self._status_with_event(ev))
+
+    def test_pair_error_is_not_blamed_on_whatsapp_or_user(self):
+        hint = self._status_with_event("pair error: failed to store device")
+        self.assertIn("status does not say why", hint)
+        self.assertIn("not the user's fault", hint)
+        self.assertNotIn("failed to store", hint)  # raw error text is not copied
+
+    def test_pair_success_without_login_is_unclear_not_reconnect(self):
+        hint = self._status_with_event("pair success")
+        self.assertIn("result is unclear", hint)
+        self.assertIn("Do not call reconnect", hint)
+
+    def test_explicit_end_wins_over_code_to_qr_advice(self):
+        hint = self._status_with_event("pair error: x", phone_reached_bridge=True)
+        self.assertIn("hit an error at the last step", hint)
+
+    def test_routine_close_falls_back_to_normal_hint(self):
+        hint = self._status_with_event("login socket closed by bridge (new code requested) after 3s", state="code_issued")
+        self.assertIn("show the code you already gave", hint)
+
+    def test_qr_on_screen_still_says_wait(self):
+        hint = self._status_with_event("qr served", age=10, state="qr_shown")
+        self.assertIn("A QR is on screen", hint)
+
+    def test_unreadable_bridge_means_unknown_not_failed(self):
+        self.bridge.responses["/api/status"] = (500, {"error": "boom"})
+        out = whatsapp.connection_status()
+        self.assertIn("error", out)
+        self.assertIn("UNKNOWN", out["hint"])
+        self.assertIn("do not tell the user that linking failed", out["hint"])
 
 if __name__ == "__main__":
     unittest.main()
