@@ -44,6 +44,14 @@ go build -o whatsapp-bridge main.go          # Build
 
 After `go build` in the repo, `cp` the binary to the machine's runtime path before restarting launchd.
 
+**One binary for both machines: build with `MACOSX_DEPLOYMENT_TARGET=26.0`.** The MacBook builds for its own macOS by default (`minos 27.2` on 2026-12-13), newer than the mini's (26.7). Check with `otool -l whatsapp-bridge | grep -A4 LC_BUILD_VERSION`.
+
+```bash
+cd whatsapp-bridge && MACOSX_DEPLOYMENT_TARGET=26.0 go build -trimpath -o whatsapp-bridge .
+```
+
+**Install over a running binary with `cp` to `<path>.new` + `mv`, never `cp` onto the path itself:** overwriting the file in place makes macOS kill the running process (`OS_REASON_CODESIGNING`). On the mini the colleagues' bridges are updated with `update-whatsapp-colegi.sh` (MG_CP, `OPERATIONAL/TEAM AGENTIC SETUP/WhatsApp pentru agenti.md`), which does this.
+
 ### Python MCP Server
 ```bash
 cd whatsapp-mcp-server

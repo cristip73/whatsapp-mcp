@@ -328,6 +328,8 @@ go build -o whatsapp-bridge main.go
 
 If the build fails, it is because `whatsmeow` changed an API since your last update. Read the compiler error, adapt the call, rebuild. These are usually one-line signature changes (example from 2026-09-13: `SetStatusMessage` went from taking a `string` to taking a `types.SetStatusInput`).
 
+A build that passes is not the whole check: an update can also change behaviour behind a default. Skim `git log <old>..<new>` in the whatsmeow repo for it. Example from 2026-12-13 (`b2b1e71` → `c9d56b9`): messages this device could not get used to be requested from the phone automatically; since whatsmeow `494ae5d` that needs `client.AutomaticMessageRerequestFromPhone = true`, which `main.go` now sets.
+
 Then reinstall and restart. On macOS with launchd, remember the TCC gotcha above - copy the fresh binary out of the repo first:
 
 ```bash
