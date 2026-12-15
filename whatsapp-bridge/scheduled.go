@@ -740,6 +740,17 @@ func (h *scheduledHandler) retryHeldEdits() {
 	); err != nil {
 		h.logger.Warnf("[scheduled] cannot drop kept edits of taken-back messages: %v", err)
 	}
+	// A message with kept edits that is already in messages but still pending (history sync
+	// stored it and the bridge stopped before recording that): it is revealed, by definition.
+	if _, err := h.store.db.Exec(
+		`UPDATE scheduled_pending SET status = ?, revealed_at = ?, error = 'found in messages at startup'
+		WHERE status = ?
+		AND EXISTS (SELECT 1 FROM scheduled_edits e WHERE e.target_msg_id = scheduled_pending.msg_id AND e.chat_jid = scheduled_pending.chat_jid)
+		AND EXISTS (SELECT 1 FROM messages m WHERE m.id = scheduled_pending.msg_id AND m.chat_jid = scheduled_pending.chat_jid)`,
+		schedStatusRevealed, time.Now(), schedStatusPending,
+	); err != nil {
+		h.logger.Warnf("[scheduled] cannot reconcile pending messages that are already stored: %v", err)
+	}
 	rows, err := h.store.db.Query(
 		`SELECT DISTINCT e.target_msg_id, e.chat_jid FROM scheduled_edits e
 		JOIN scheduled_pending p ON p.msg_id = e.target_msg_id AND p.chat_jid = e.chat_jid

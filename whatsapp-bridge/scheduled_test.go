@@ -584,6 +584,45 @@ func TestScheduledKeptEditAppliedWhenMaterializedByHistory(t *testing.T) {
 	}
 }
 
+// History sync stored the message, the bridge stopped before recording it, and the key
+// never came: the kept edit is still applied on the next connect.
+func TestScheduledKeptEditAppliedAfterInterruptedHistorySync(t *testing.T) {
+	f := newSchedFixture(t)
+	sender := types.NewJID("111222333", types.HiddenUserServer)
+	evt := f.sealedEvent("MSG25", "rk-25", false, &waProto.Message{Conversation: proto.String("înainte")})
+	chat := evt.Info.Chat.String()
+	f.h.messageArrived(evt)
+	// A second sealed message, with a kept edit but not stored anywhere: must stay pending.
+	f.h.messageArrived(f.sealedEvent("MSG26", "rk-26", false, &waProto.Message{Conversation: proto.String("x")}))
+	f.flush()
+	for id, target := range map[string]string{"EDIT8": "MSG25", "EDIT9": "MSG26"} {
+		if !f.h.holdEdit(editEvent(id, target, "după", sender, false, 1_797_000_200_000)) {
+			t.Fatalf("edit of %s not kept", target)
+		}
+	}
+	if err := f.store.StoreChat(chat, chat, evt.Info.Timestamp); err != nil {
+		t.Fatal(err)
+	}
+	if err := f.store.StoreMessage("MSG25", chat, sender.User, "înainte", evt.Info.Timestamp, false, "", "", "", nil, nil, nil, 0); err != nil {
+		t.Fatal(err)
+	}
+	// materialized never ran. Next connect:
+	f.h.retryPending()
+	if content, _, _, _ := f.stored("MSG25"); content != "după" {
+		t.Fatalf("content = %q, want the kept edit", content)
+	}
+	if got := f.status("MSG25"); got != schedStatusRevealed {
+		t.Fatalf("status = %s, want revealed", got)
+	}
+	if got := f.status("MSG26"); got != schedStatusPending {
+		t.Fatalf("a message that is not stored was marked %s", got)
+	}
+	var n int
+	if err := f.store.db.QueryRow(`SELECT COUNT(*) FROM scheduled_edits`).Scan(&n); err != nil || n != 1 {
+		t.Fatalf("kept edits = %d, want only the one still waiting (err %v)", n, err)
+	}
+}
+
 func TestScheduledCancelDropsKeptEdits(t *testing.T) {
 	f := newSchedFixture(t)
 	sender := types.NewJID("111222333", types.HiddenUserServer)
