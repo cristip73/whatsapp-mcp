@@ -1,0 +1,410 @@
+package main
+
+import (
+	"crypto/aes"
+	"crypto/cipher"
+	"encoding/base64"
+	"encoding/hex"
+	"fmt"
+	"strings"
+	"testing"
+	"time"
+
+	waBinary "go.mau.fi/whatsmeow/binary"
+	waProto "go.mau.fi/whatsmeow/binary/proto"
+	"go.mau.fi/whatsmeow/proto/waE2E"
+	"go.mau.fi/whatsmeow/types"
+	"go.mau.fi/whatsmeow/types/events"
+	waLog "go.mau.fi/whatsmeow/util/log"
+	"google.golang.org/protobuf/proto"
+)
+
+// seal does what WhatsApp Web's encryptWithRevealKey does: AES-256-GCM, 12-byte IV, no AAD.
+func seal(t *testing.T, key, iv []byte, inner *waProto.Message) []byte {
+	t.Helper()
+	plain, err := proto.Marshal(inner)
+	if err != nil {
+		t.Fatal(err)
+	}
+	block, err := aes.NewCipher(key)
+	if err != nil {
+		t.Fatal(err)
+	}
+	gcm, err := cipher.NewGCM(block)
+	if err != nil {
+		t.Fatal(err)
+	}
+	return gcm.Seal(nil, iv, plain, nil)
+}
+
+type schedFixture struct {
+	t     *testing.T
+	h     *scheduledHandler
+	store *MessageStore
+	key   []byte
+	iv    []byte
+}
+
+func newSchedFixture(t *testing.T) *schedFixture {
+	t.Helper()
+	store, err := NewMessageStore(t.TempDir())
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { store.Close() })
+	h := newScheduledHandler(store, waLog.Noop)
+	// Same storing as processMessage, without the client-dependent chat name lookup.
+	h.process = func(evt *events.Message) bool {
+		chat := evt.Info.Chat.String()
+		if inner := evt.Message.GetAssociatedChildMessage().GetMessage(); inner != nil {
+			evt.Message = inner
+		}
+		content := extractTextContent(evt.Message)
+		mediaType, filename, url, mk, sha, encSha, length := extractMediaInfo(evt.Message, evt.Info.ID)
+		if content == "" && mediaType == "" {
+			return false
+		}
+		if err := store.StoreChat(chat, chat, evt.Info.Timestamp); err != nil {
+			t.Fatal(err)
+		}
+		if err := store.StoreMessage(evt.Info.ID, chat, evt.Info.Sender.User, content, evt.Info.Timestamp,
+			evt.Info.IsFromMe, mediaType, filename, url, mk, sha, encSha, length); err != nil {
+			t.Fatal(err)
+		}
+		return true
+	}
+	key := make([]byte, 32)
+	for i := range key {
+		key[i] = byte(i + 1)
+	}
+	return &schedFixture{t: t, h: h, store: store, key: key, iv: []byte("123456789012")}
+}
+
+// flush waits until everything queued so far has run.
+func (f *schedFixture) flush() {
+	f.t.Helper()
+	done := make(chan struct{})
+	f.h.enqueue(func() { close(done) })
+	select {
+	case <-done:
+	case <-time.After(5 * time.Second):
+		f.t.Fatal("scheduled work queue did not drain")
+	}
+}
+
+func (f *schedFixture) sealedEvent(id, rkid string, fromMe bool, inner *waProto.Message) *events.Message {
+	chat := types.NewJID("120363000000000001", types.GroupServer)
+	sender := types.NewJID("111222333", types.HiddenUserServer)
+	return &events.Message{
+		Info: types.MessageInfo{
+			MessageSource: types.MessageSource{Chat: chat, Sender: sender, IsFromMe: fromMe, IsGroup: true},
+			ID:            id,
+			Timestamp:     time.Unix(1_797_000_000, 0),
+		},
+		Message: &waProto.Message{ConditionalRevealMessage: &waE2E.ConditionalRevealMessage{
+			EncPayload:                   seal(f.t, f.key, f.iv, inner),
+			EncIV:                        f.iv,
+			ConditionalRevealMessageType: waE2E.ConditionalRevealMessage_SCHEDULED_MESSAGE.Enum(),
+			RevealKeyID:                  proto.String(rkid),
+		}},
+	}
+}
+
+func (f *schedFixture) stored(id string) (content string, ts time.Time, fromMe, found bool) {
+	f.t.Helper()
+	err := f.store.db.QueryRow(`SELECT content, timestamp, is_from_me FROM messages WHERE id = ?`, id).Scan(&content, &ts, &fromMe)
+	if err != nil {
+		return "", time.Time{}, false, false
+	}
+	return content, ts, fromMe, true
+}
+
+func (f *schedFixture) status(id string) string {
+	f.t.Helper()
+	var s string
+	if err := f.store.db.QueryRow(`SELECT status FROM scheduled_pending WHERE msg_id = ?`, id).Scan(&s); err != nil {
+		return "(no row: " + err.Error() + ")"
+	}
+	return s
+}
+
+func revealNode(rkid string, key []byte, st string) *waBinary.Node {
+	payload := fmt.Sprintf(`{"data":{"xwa2_notify_scheduled_message_reveal":{"rkid":%q,"rk":%q,"chat_jid":"120363000000000001@g.us","st":%s}}}`,
+		rkid, base64.RawURLEncoding.EncodeToString(key), st)
+	return &waBinary.Node{
+		Tag:   "notification",
+		Attrs: waBinary.Attrs{"type": "mex", "from": types.NewJID("120363000000000001", types.GroupServer), "t": "1797000900"},
+		Content: []waBinary.Node{{
+			Tag:     "update",
+			Attrs:   waBinary.Attrs{"op_name": "NotificationScheduledMessageReveal"},
+			Content: []byte(payload),
+		}},
+	}
+}
+
+func postNode(rkid, status string) *waBinary.Node {
+	payload := fmt.Sprintf(`{"data":{"xwa2_notify_scheduled_message_post":{"rkid":%q,"status":%q}}}`, rkid, status)
+	return &waBinary.Node{
+		Tag:   "notification",
+		Attrs: waBinary.Attrs{"type": "mex", "from": "s.whatsapp.net", "t": "1797000950"},
+		Content: []waBinary.Node{{
+			Tag:     "update",
+			Attrs:   waBinary.Attrs{"op_name": "NotificationScheduledMessagePost"},
+			Content: []byte(payload),
+		}},
+	}
+}
+
+func TestScheduledMessageThenKey(t *testing.T) {
+	f := newSchedFixture(t)
+	evt := f.sealedEvent("MSG1", "rk-1", false, &waProto.Message{Conversation: proto.String("Întrebarea zilei: ce ai mâncat?")})
+
+	if !f.h.messageArrived(evt) {
+		t.Fatal("sealed message not recognised")
+	}
+	f.flush()
+	if _, _, _, found := f.stored("MSG1"); found {
+		t.Fatal("message visible before its key arrived")
+	}
+	if got := f.status("MSG1"); got != schedStatusPending {
+		t.Fatalf("status = %s, want pending", got)
+	}
+
+	// The key comes through the logger tap, exactly as whatsmeow hands nodes to recvLog.
+	logger := f.h.tap(waLog.Noop).Sub("Recv")
+	logger.Debugf("%s", revealNode("rk-1", f.key, "1797000900"))
+	f.flush()
+
+	content, ts, fromMe, found := f.stored("MSG1")
+	if !found {
+		t.Fatalf("message not stored after reveal (status %s)", f.status("MSG1"))
+	}
+	if content != "Întrebarea zilei: ce ai mâncat?" || fromMe {
+		t.Fatalf("stored %q from_me=%v", content, fromMe)
+	}
+	if ts.Unix() != 1797000900 {
+		t.Fatalf("timestamp = %d, want the scheduled time 1797000900", ts.Unix())
+	}
+	if got := f.status("MSG1"); got != schedStatusRevealed {
+		t.Fatalf("status = %s, want revealed", got)
+	}
+	if f.h.nodesSeen.Load() == 0 {
+		t.Fatal("tap did not count the node")
+	}
+}
+
+func TestScheduledKeyThenMessage(t *testing.T) {
+	f := newSchedFixture(t)
+	f.h.onNode(revealNode("rk-2", f.key, `"1797000900000"`)) // string, in milliseconds
+	f.flush()
+
+	evt := f.sealedEvent("MSG2", "rk-2", false, &waProto.Message{
+		ExtendedTextMessage: &waE2E.ExtendedTextMessage{Text: proto.String("anunț")},
+	})
+	f.h.messageArrived(evt)
+	f.flush()
+
+	content, ts, _, found := f.stored("MSG2")
+	if !found || content != "anunț" {
+		t.Fatalf("found=%v content=%q status=%s", found, content, f.status("MSG2"))
+	}
+	if ts.Unix() != 1797000900 {
+		t.Fatalf("timestamp = %d, want 1797000900 (milliseconds normalised)", ts.Unix())
+	}
+}
+
+func TestScheduledOwnMessageWaitsForPost(t *testing.T) {
+	f := newSchedFixture(t)
+	st := time.Now().Add(-time.Minute).Unix()
+
+	// Our own scheduled message: the stanza carries the key, the payload is sealed.
+	f.h.onNode(&waBinary.Node{
+		Tag:   "message",
+		Attrs: waBinary.Attrs{"id": "MSG3", "from": "120363000000000001@g.us"},
+		Content: []waBinary.Node{
+			{Tag: "enc", Content: []byte{1, 2, 3}},
+			{Tag: "meta", Attrs: waBinary.Attrs{"type": "scheduled_message", "st": fmt.Sprint(st)},
+				Content: []waBinary.Node{{Tag: "key", Attrs: waBinary.Attrs{"rkid": "rk-3"}, Content: []byte(hex.EncodeToString(f.key))}}},
+		},
+	})
+	f.h.messageArrived(f.sealedEvent("MSG3", "rk-3", true, &waProto.Message{Conversation: proto.String("al meu")}))
+	f.flush()
+	if _, _, _, found := f.stored("MSG3"); found {
+		t.Fatal("own scheduled message stored before the server posted it")
+	}
+
+	f.h.onNode(postNode("rk-3", "SUCCESS"))
+	f.flush()
+	content, ts, fromMe, found := f.stored("MSG3")
+	if !found || content != "al meu" || !fromMe {
+		t.Fatalf("found=%v content=%q from_me=%v status=%s", found, content, fromMe, f.status("MSG3"))
+	}
+	if ts.Unix() != st {
+		t.Fatalf("timestamp = %d, want the scheduled time %d", ts.Unix(), st)
+	}
+}
+
+func TestScheduledOwnMessagePostFailure(t *testing.T) {
+	f := newSchedFixture(t)
+	f.h.keyArrived("rk-4", f.key, 0, "", "meta", false)
+	f.h.messageArrived(f.sealedEvent("MSG4", "rk-4", true, &waProto.Message{Conversation: proto.String("x")}))
+	f.h.onNode(postNode("rk-4", "FAILED"))
+	f.flush()
+	if _, _, _, found := f.stored("MSG4"); found {
+		t.Fatal("stored a message the server did not post")
+	}
+	if got := f.status("MSG4"); got != schedStatusNotPosted {
+		t.Fatalf("status = %s, want not_posted", got)
+	}
+}
+
+func TestScheduledWrongKeyKeepsPayload(t *testing.T) {
+	f := newSchedFixture(t)
+	f.h.messageArrived(f.sealedEvent("MSG5", "rk-5", false, &waProto.Message{Conversation: proto.String("x")}))
+	wrong := make([]byte, 32)
+	f.h.onNode(revealNode("rk-5", wrong, "1797000900"))
+	f.flush()
+	if _, _, _, found := f.stored("MSG5"); found {
+		t.Fatal("stored a message opened with the wrong key")
+	}
+	if got := f.status("MSG5"); got != schedStatusFailed {
+		t.Fatalf("status = %s, want failed", got)
+	}
+	var n int
+	if err := f.store.db.QueryRow(`SELECT length(enc_payload) FROM scheduled_pending WHERE msg_id = 'MSG5'`).Scan(&n); err != nil || n == 0 {
+		t.Fatalf("sealed payload not kept after a failed reveal (len=%d, err=%v)", n, err)
+	}
+}
+
+func TestScheduledCancelledAndRedelivery(t *testing.T) {
+	f := newSchedFixture(t)
+	evt := f.sealedEvent("MSG6", "rk-6", false, &waProto.Message{Conversation: proto.String("x")})
+	f.h.messageArrived(evt)
+	f.h.messageArrived(evt) // redelivered: must not fail or duplicate
+	f.h.cancelled("MSG6", evt.Info.Chat.String())
+	f.h.onNode(revealNode("rk-6", f.key, "1797000900"))
+	f.flush()
+	if _, _, _, found := f.stored("MSG6"); found {
+		t.Fatal("an unscheduled message was revealed")
+	}
+	if got := f.status("MSG6"); got != schedStatusCancelled {
+		t.Fatalf("status = %s, want cancelled", got)
+	}
+}
+
+func TestScheduledMediaWithCaptionAndAlbumChild(t *testing.T) {
+	f := newSchedFixture(t)
+	img := &waProto.Message{AssociatedChildMessage: &waE2E.FutureProofMessage{Message: &waProto.Message{
+		ImageMessage: &waE2E.ImageMessage{
+			Caption:  proto.String("meniul de mâine"),
+			URL:      proto.String("https://mmg.whatsapp.net/x"),
+			MediaKey: []byte{9, 9, 9},
+		},
+	}}}
+	f.h.messageArrived(f.sealedEvent("MSG7", "rk-7", false, img))
+	f.h.onNode(revealNode("rk-7", f.key, "1797000900"))
+	f.flush()
+	var content, mediaType string
+	if err := f.store.db.QueryRow(`SELECT content, media_type FROM messages WHERE id = 'MSG7'`).Scan(&content, &mediaType); err != nil {
+		t.Fatalf("not stored: %v (status %s)", err, f.status("MSG7"))
+	}
+	if content != "meniul de mâine" || mediaType != "image" {
+		t.Fatalf("content=%q media_type=%q", content, mediaType)
+	}
+}
+
+func TestScheduledUnsupportedContentIsKept(t *testing.T) {
+	f := newSchedFixture(t)
+	f.h.messageArrived(f.sealedEvent("MSG8", "rk-8", false, &waProto.Message{
+		LocationMessage: &waE2E.LocationMessage{DegreesLatitude: proto.Float64(44.4)},
+	}))
+	f.h.onNode(revealNode("rk-8", f.key, "1797000900"))
+	f.flush()
+	if got := f.status("MSG8"); got != schedStatusUnsupported {
+		t.Fatalf("status = %s, want unsupported", got)
+	}
+	var errText string
+	_ = f.store.db.QueryRow(`SELECT error FROM scheduled_pending WHERE msg_id = 'MSG8'`).Scan(&errText)
+	if !strings.Contains(errText, "locationMessage") {
+		t.Fatalf("error = %q, want the field name", errText)
+	}
+}
+
+func TestScheduledTapIgnoresOtherNodes(t *testing.T) {
+	f := newSchedFixture(t)
+	logger := f.h.tap(waLog.Noop)
+	// Not the Recv module, not a node, another notification type, a newsletter mex: all ignored.
+	logger.Sub("Send").Debugf("%s", revealNode("rk-9", f.key, "1"))
+	logger.Sub("Recv").Debugf("%s", "plain string")
+	logger.Sub("Recv").Debugf("%s", &waBinary.Node{Tag: "notification", Attrs: waBinary.Attrs{"type": "devices"}})
+	logger.Sub("Recv").Debugf("%s", &waBinary.Node{Tag: "notification", Attrs: waBinary.Attrs{"type": "mex"},
+		Content: []waBinary.Node{{Tag: "update", Attrs: waBinary.Attrs{"op_name": "NotificationNewsletterJoin"}, Content: []byte(`{"data":{}}`)}}})
+	logger.Sub("Recv").Debugf("%s", &waBinary.Node{Tag: "message", Attrs: waBinary.Attrs{"id": "X"},
+		Content: []waBinary.Node{{Tag: "meta", Attrs: waBinary.Attrs{"polltype": "creation"}}}})
+	f.flush()
+	var n int
+	if err := f.store.db.QueryRow(`SELECT COUNT(*) FROM scheduled_keys`).Scan(&n); err != nil || n != 0 {
+		t.Fatalf("keys stored from unrelated nodes: %d (err %v)", n, err)
+	}
+}
+
+func TestRevealTimeNeverInTheFuture(t *testing.T) {
+	now := time.Unix(1_797_000_000, 0)
+	if got := revealTime(now.Unix()-3600, now); got.Unix() != now.Unix()-3600 {
+		t.Fatalf("past scheduled time not kept: %v", got)
+	}
+	if got := revealTime(now.Unix()+3600, now); !got.Equal(now) {
+		t.Fatalf("future scheduled time not clamped: %v", got)
+	}
+	if got := revealTime(0, now); !got.Equal(now) {
+		t.Fatalf("unknown scheduled time: %v", got)
+	}
+}
+
+func TestDecodeRevealKeyB64(t *testing.T) {
+	key := make([]byte, 32)
+	for i := range key {
+		key[i] = byte(250 - i) // forces '-' / '_' vs '+' / '/' to differ between alphabets
+	}
+	for name, enc := range map[string]*base64.Encoding{
+		"rawurl": base64.RawURLEncoding, "url": base64.URLEncoding, "rawstd": base64.RawStdEncoding, "std": base64.StdEncoding,
+	} {
+		got, err := decodeRevealKeyB64(enc.EncodeToString(key))
+		if err != nil || string(got) != string(key) {
+			t.Fatalf("%s: err=%v", name, err)
+		}
+	}
+	if _, err := decodeRevealKeyB64(base64.RawURLEncoding.EncodeToString(key[:16])); err == nil {
+		t.Fatal("accepted a 16-byte key")
+	}
+}
+
+func TestEditUpdatesOnlyTheSendersMessage(t *testing.T) {
+	store, err := NewMessageStore(t.TempDir())
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer store.Close()
+	chat := "120363000000000001@g.us"
+	ts := time.Unix(1_797_000_000, 0)
+	if err := store.StoreChat(chat, "g", ts); err != nil {
+		t.Fatal(err)
+	}
+	if err := store.StoreMessage("E1", chat, "111", "înainte", ts, false, "", "", "", nil, nil, nil, 0); err != nil {
+		t.Fatal(err)
+	}
+	if n, err := store.UpdateMessageContent("E1", chat, "999", false, "fals"); err != nil || n != 0 {
+		t.Fatalf("edit from another sender applied: n=%d err=%v", n, err)
+	}
+	if n, err := store.UpdateMessageContent("E1", chat, "111", true, "fals"); err != nil || n != 0 {
+		t.Fatalf("from_me edit applied to someone else's message: n=%d err=%v", n, err)
+	}
+	if n, err := store.UpdateMessageContent("E1", chat, "111", false, "după"); err != nil || n != 1 {
+		t.Fatalf("legit edit not applied: n=%d err=%v", n, err)
+	}
+	var content string
+	_ = store.db.QueryRow(`SELECT content FROM messages WHERE id = 'E1'`).Scan(&content)
+	if content != "după" {
+		t.Fatalf("content = %q", content)
+	}
+}
