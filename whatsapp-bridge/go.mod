@@ -32,4 +32,4 @@ require (
 	golang.org/x/text v0.44.0 // indirect
 )
 
-replace go.mau.fi/whatsmeow => github.com/cristip73/whatsmeow v0.0.0-20261215092710-5cc59c94fa43
+replace go.mau.fi/whatsmeow => github.com/cristip73/whatsmeow v0.0.0-20261215094240-7f978bdd473c

@@ -101,6 +101,17 @@ func (store *MessageStore) initScheduledTables() error {
 			post_status TEXT,
 			created_at TIMESTAMP DEFAULT CURRENT_TIMESTAMP
 		);
+
+		CREATE TABLE IF NOT EXISTS scheduled_edits (
+			chat_jid TEXT NOT NULL,
+			edit_id TEXT NOT NULL,
+			target_msg_id TEXT NOT NULL,
+			sender_jid TEXT NOT NULL,
+			is_from_me BOOLEAN NOT NULL,
+			received_at TIMESTAMP NOT NULL,
+			message BLOB NOT NULL,
+			PRIMARY KEY (chat_jid, edit_id)
+		);
 	`)
 	return err
 }
@@ -172,20 +183,20 @@ func (h *scheduledHandler) postEvent(evt *events.ScheduledMessagePost) {
 
 // ownKeyArrived records the reveal key our own scheduled message carries in its stanza
 // (whatsmeow puts it in MsgMetaInfo). Not released: the message has not been posted yet.
+// The key is written before the event handler returns, like the sealed payload: a stanza
+// whatsmeow has handed over is not delivered a second time.
 func (h *scheduledHandler) ownKeyArrived(info *types.MessageInfo) {
 	rkid := info.MsgMetaInfo.ScheduledRevealKeyID
 	if rkid == "" {
 		return
 	}
-	msgID := info.ID
 	key := normalizeRevealKey(info.MsgMetaInfo.ScheduledRevealKey)
 	st := normalizeUnixSeconds(unixOrZero(info.MsgMetaInfo.ScheduledTime))
-	h.enqueue(func() {
-		h.logger.Infof("[scheduled] own scheduled message %s: key in stanza (rkid=%s, st=%d, key_len=%d)", msgID, rkid, st, len(key))
-		h.keyArrived(rkid, key, st, "", "meta", false)
-	})
+	h.logger.Infof("[scheduled] own scheduled message %s: key in stanza (rkid=%s, st=%d, key_len=%d)", info.ID, rkid, st, len(key))
+	if h.storeKey(rkid, key, st, "", "meta", false) {
+		h.enqueue(func() { h.tryReveal(rkid) })
+	}
 }
-
 func unixOrZero(t time.Time) int64 {
 	if t.IsZero() {
 		return 0
@@ -307,25 +318,57 @@ func (h *scheduledHandler) onNode(node *waBinary.Node) {
 	}
 }
 
+// Names and JID servers the diagnostic line may print. Anything else is counted, not shown.
+var (
+	mexShapeNames   = map[string]bool{"xwa2_notify_scheduled_message_reveal": true, "xwa2_notify_scheduled_message_post": true}
+	mexShapeFields  = map[string]bool{"rkid": true, "rk": true, "chat_jid": true, "st": true, "status": true}
+	mexShapeServers = map[string]bool{
+		types.GroupServer: true, types.HiddenUserServer: true, types.DefaultUserServer: true,
+		types.NewsletterServer: true, types.BroadcastServer: true,
+	}
+)
+
 // mexShape describes the JSON of a scheduled-message mex notification without any of its
-// values: for each field its JSON kind and length, plus what tells base64 variants apart.
+// values: for each known field its JSON kind and length, plus what tells base64 variants
+// apart. Unknown names are not printed either, only how many there are.
 func mexShape(payload []byte) string {
 	var p struct {
-		Data map[string]map[string]json.RawMessage `json:"data"`
+		Data map[string]json.RawMessage `json:"data"`
 	}
 	if err := json.Unmarshal(payload, &p); err != nil {
 		return fmt.Sprintf("unparsable (%d bytes)", len(payload))
 	}
 	var parts []string
-	for name, fields := range p.Data {
+	unknownNames := 0
+	for name, raw := range p.Data {
+		if !mexShapeNames[name] {
+			unknownNames++
+			continue
+		}
+		var fields map[string]json.RawMessage
+		if json.Unmarshal(raw, &fields) != nil {
+			parts = append(parts, name+"="+jsonValueShape("", raw))
+			continue
+		}
 		var fs []string
-		for field, raw := range fields {
-			fs = append(fs, field+"="+jsonValueShape(field, raw))
+		unknownFields := 0
+		for field, value := range fields {
+			if !mexShapeFields[field] {
+				unknownFields++
+				continue
+			}
+			fs = append(fs, field+"="+jsonValueShape(field, value))
 		}
 		sort.Strings(fs)
+		if unknownFields > 0 {
+			fs = append(fs, fmt.Sprintf("other_fields=%d", unknownFields))
+		}
 		parts = append(parts, name+"{"+strings.Join(fs, ", ")+"}")
 	}
 	sort.Strings(parts)
+	if unknownNames > 0 {
+		parts = append(parts, fmt.Sprintf("other_names=%d", unknownNames))
+	}
 	return strings.Join(parts, " ")
 }
 
@@ -350,9 +393,11 @@ func jsonValueShape(field string, raw json.RawMessage) string {
 			_, err := strconv.ParseInt(v, 10, 64)
 			out += fmt.Sprintf("[numeric=%v]", err == nil)
 		case "chat_jid":
-			if i := strings.LastIndex(v, "@"); i >= 0 {
-				out += "[server=" + v[i+1:] + "]"
+			server := "other"
+			if i := strings.LastIndex(v, "@"); i >= 0 && mexShapeServers[v[i+1:]] {
+				server = v[i+1:]
 			}
+			out += "[server=" + server + "]"
 		}
 		return out
 	case strings.HasPrefix(text, "{"):
@@ -360,7 +405,7 @@ func jsonValueShape(field string, raw json.RawMessage) string {
 	case strings.HasPrefix(text, "["):
 		return "array"
 	default:
-		return fmt.Sprintf("number(digits=%d)", len(strings.TrimLeft(text, "-")))
+		return fmt.Sprintf("number(%d chars, integer=%v)", len(text), !strings.ContainsAny(text, ".eE"))
 	}
 }
 
@@ -539,6 +584,7 @@ func (h *scheduledHandler) cancelled(msgID, chatJID, bySenderJID string, byMe, c
 		h.logger.Warnf("[scheduled] cannot mark %s in %s %s: %v", msgID, chatJID, newStatus, err)
 		return
 	}
+	_, _ = h.store.db.Exec(`DELETE FROM scheduled_edits WHERE target_msg_id = ? AND chat_jid = ?`, msgID, chatJID)
 	h.logger.Infof("[scheduled] scheduled message %s in %s taken back by its sender (%s)", msgID, chatJID, newStatus)
 }
 
@@ -568,6 +614,90 @@ func (h *scheduledHandler) waitForReveal(msgID, chatJID string) {
 	h.mu.Unlock() //nolint:staticcheck // waiting is the point
 }
 
+// holdEdit keeps an edit whose target is a scheduled message not revealed yet: there is no
+// row to edit, and the reveal would store the text from before the edit. The edit is applied
+// right after the reveal (applyHeldEdits). Returns true when the edit was kept. Call it
+// after waitForReveal.
+func (h *scheduledHandler) holdEdit(msg *events.Message) bool {
+	targetID := msg.Message.GetProtocolMessage().GetKey().GetID()
+	chatJID := msg.Info.Chat.String()
+	if targetID == "" {
+		return false
+	}
+	h.mu.Lock()
+	defer h.mu.Unlock()
+	var status string
+	if h.store.db.QueryRow(
+		`SELECT status FROM scheduled_pending WHERE msg_id = ? AND chat_jid = ?`, targetID, chatJID,
+	).Scan(&status) != nil || status != schedStatusPending {
+		return false
+	}
+	raw, err := proto.Marshal(msg.Message)
+	if err != nil {
+		h.logger.Warnf("[scheduled] cannot keep edit %s of sealed message %s in %s: %v", msg.Info.ID, targetID, chatJID, err)
+		return false
+	}
+	if _, err := h.store.db.Exec(
+		`INSERT OR IGNORE INTO scheduled_edits (chat_jid, edit_id, target_msg_id, sender_jid, is_from_me, received_at, message)
+		VALUES (?, ?, ?, ?, ?, ?, ?)`,
+		chatJID, msg.Info.ID, targetID, msg.Info.Sender.String(), msg.Info.IsFromMe, msg.Info.Timestamp, raw,
+	); err != nil {
+		h.logger.Errorf("[scheduled] FAILED to keep edit %s of sealed message %s in %s: %v", msg.Info.ID, targetID, chatJID, err)
+		return false
+	}
+	h.logger.Infof("[scheduled] edit %s of sealed message %s in %s kept; applied when the message is revealed", msg.Info.ID, targetID, chatJID)
+	return true
+}
+
+// applyHeldEdits runs the edits kept by holdEdit through the normal message processing,
+// oldest first. Called with h.mu held, right after msgID was stored.
+func (h *scheduledHandler) applyHeldEdits(msgID, chatJID string) {
+	rows, err := h.store.db.Query(
+		`SELECT edit_id, sender_jid, is_from_me, received_at, message FROM scheduled_edits
+		WHERE target_msg_id = ? AND chat_jid = ? ORDER BY received_at, rowid`, msgID, chatJID,
+	)
+	if err != nil {
+		h.logger.Warnf("[scheduled] cannot read kept edits of %s in %s: %v", msgID, chatJID, err)
+		return
+	}
+	type heldEdit struct {
+		id, senderJID string
+		isFromMe      bool
+		ts            time.Time
+		raw           []byte
+	}
+	var edits []heldEdit
+	for rows.Next() {
+		var e heldEdit
+		if rows.Scan(&e.id, &e.senderJID, &e.isFromMe, &e.ts, &e.raw) == nil {
+			edits = append(edits, e)
+		}
+	}
+	rows.Close()
+	chat, chatErr := types.ParseJID(chatJID)
+	for _, e := range edits {
+		var inner waProto.Message
+		sender, senderErr := types.ParseJID(e.senderJID)
+		if err := proto.Unmarshal(e.raw, &inner); err != nil || chatErr != nil || senderErr != nil {
+			h.logger.Warnf("[scheduled] kept edit %s of %s in %s is unreadable; dropped", e.id, msgID, chatJID)
+		} else if _, err := h.process(&events.Message{
+			Info: types.MessageInfo{
+				MessageSource: types.MessageSource{Chat: chat, Sender: sender, IsFromMe: e.isFromMe, IsGroup: chat.Server == types.GroupServer},
+				ID:            e.id,
+				Timestamp:     e.ts,
+			},
+			Message:    &inner,
+			RawMessage: &inner,
+		}); err != nil {
+			h.logger.Errorf("[scheduled] kept edit %s of %s in %s NOT applied: %v", e.id, msgID, chatJID, err)
+			continue
+		}
+		if _, err := h.store.db.Exec(`DELETE FROM scheduled_edits WHERE chat_jid = ? AND edit_id = ?`, chatJID, e.id); err != nil {
+			h.logger.Warnf("[scheduled] cannot remove kept edit %s in %s: %v", e.id, chatJID, err)
+		}
+	}
+}
+
 // materialized records that a scheduled message reached messages by another road (a history
 // sync delivered it in clear, i.e. after it was posted), so it is not waited for any more.
 func (h *scheduledHandler) materialized(msgID, chatJID string) {
@@ -589,9 +719,16 @@ func (h *scheduledHandler) materialized(msgID, chatJID string) {
 // ---------------------------------------------------------------------------------------------
 // Key / post arrive
 
-// keyArrived records a reveal key. released=true means the server let it out (the scheduled
-// time came); false is our own message's inline key, usable only after the post notification.
+// keyArrived records a reveal key and opens what it can open. released=true means the
+// server let it out (the scheduled time came); false is our own message's inline key,
+// usable only after the post notification.
 func (h *scheduledHandler) keyArrived(rkid string, key []byte, scheduledTS int64, chatJID, source string, released bool) {
+	if h.storeKey(rkid, key, scheduledTS, chatJID, source, released) {
+		h.tryReveal(rkid)
+	}
+}
+
+func (h *scheduledHandler) storeKey(rkid string, key []byte, scheduledTS int64, chatJID, source string, released bool) bool {
 	_, err := h.store.db.Exec(
 		`INSERT INTO scheduled_keys (reveal_key_id, reveal_key, scheduled_ts, released, source, chat_jid)
 		VALUES (?, ?, ?, ?, ?, ?)
@@ -605,9 +742,9 @@ func (h *scheduledHandler) keyArrived(rkid string, key []byte, scheduledTS int64
 	)
 	if err != nil {
 		h.logger.Errorf("[scheduled] FAILED to store reveal key rkid=%s: %v", rkid, err)
-		return
+		return false
 	}
-	h.tryReveal(rkid)
+	return true
 }
 
 // postArrived handles the sender-side notification: the server posted (or failed to post)
@@ -731,6 +868,9 @@ func (h *scheduledHandler) tryReveal(rkid string) {
 			status, errText, time.Now(), r.msgID, r.chatJID, schedStatusPending,
 		); err != nil {
 			h.logger.Warnf("[scheduled] cannot update status of %s in %s: %v", r.msgID, r.chatJID, err)
+		}
+		if status == schedStatusRevealed {
+			h.applyHeldEdits(r.msgID, r.chatJID)
 		}
 	}
 }

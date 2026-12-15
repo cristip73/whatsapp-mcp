@@ -14,6 +14,7 @@ import (
 
 	waBinary "go.mau.fi/whatsmeow/binary"
 	waProto "go.mau.fi/whatsmeow/binary/proto"
+	"go.mau.fi/whatsmeow/proto/waCommon"
 	"go.mau.fi/whatsmeow/proto/waE2E"
 	"go.mau.fi/whatsmeow/types"
 	"go.mau.fi/whatsmeow/types/events"
@@ -66,6 +67,11 @@ func newSchedFixture(t *testing.T) *schedFixture {
 		chat := evt.Info.Chat.String()
 		if inner := evt.Message.GetAssociatedChildMessage().GetMessage(); inner != nil {
 			evt.Message = inner
+		}
+		if pm := evt.Message.GetProtocolMessage(); pm.GetType() == waProto.ProtocolMessage_MESSAGE_EDIT {
+			_, err := store.UpdateMessageContent(pm.GetKey().GetID(), chat, evt.Info.Sender.ToNonAD().String(), evt.Info.IsFromMe,
+				extractTextContent(pm.GetEditedMessage()), pm.GetTimestampMS())
+			return false, err
 		}
 		content := extractTextContent(evt.Message)
 		mediaType, filename, url, mk, sha, encSha, length := extractMediaInfo(evt.Message, evt.Info.ID)
@@ -455,6 +461,111 @@ func TestScheduledEditWaitsForQueuedReveal(t *testing.T) {
 	}
 }
 
+func editEvent(id, targetID, text string, sender types.JID, fromMe bool, editMS int64) *events.Message {
+	chat := types.NewJID("120363000000000001", types.GroupServer)
+	msg := &waProto.Message{ProtocolMessage: &waE2E.ProtocolMessage{
+		Type:          waE2E.ProtocolMessage_MESSAGE_EDIT.Enum(),
+		Key:           &waCommon.MessageKey{ID: proto.String(targetID)},
+		EditedMessage: &waProto.Message{Conversation: proto.String(text)},
+		TimestampMS:   proto.Int64(editMS),
+	}}
+	return &events.Message{
+		Info: types.MessageInfo{
+			MessageSource: types.MessageSource{Chat: chat, Sender: sender, IsFromMe: fromMe, IsGroup: true},
+			ID:            id,
+			Timestamp:     time.UnixMilli(editMS),
+		},
+		Message: msg, RawMessage: msg,
+	}
+}
+
+// An edit that comes before the reveal key (whatsmeow hands events over in stanza order,
+// so the key may still be behind it) is kept and applied when the message is revealed.
+func TestScheduledEditBeforeRevealIsApplied(t *testing.T) {
+	f := newSchedFixture(t)
+	sender := types.NewJID("111222333", types.HiddenUserServer)
+	f.h.messageArrived(f.sealedEvent("MSG20", "rk-20", false, &waProto.Message{Conversation: proto.String("înainte")}))
+	f.flush()
+
+	// A stranger's edit is kept too, and refused when applied; the sender's two edits win in order.
+	stranger := editEvent("EDIT0", "MSG20", "al altcuiva", types.NewJID("999", types.HiddenUserServer), false, 1_797_000_100_000)
+	first := editEvent("EDIT1", "MSG20", "după", sender, false, 1_797_000_200_000)
+	second := editEvent("EDIT2", "MSG20", "după a doua", sender, false, 1_797_000_300_000)
+	for _, e := range []*events.Message{stranger, first, second, second} { // the last one redelivered
+		f.h.waitForReveal("MSG20", e.Info.Chat.String())
+		if !f.h.holdEdit(e) {
+			t.Fatalf("edit %s of a sealed message not kept", e.Info.ID)
+		}
+	}
+	if _, _, _, found := f.stored("MSG20"); found {
+		t.Fatal("message visible before its key arrived")
+	}
+
+	f.deliver(revealNode("rk-20", f.key, "1797000900"))
+	f.flush()
+	content, _, _, found := f.stored("MSG20")
+	if !found || content != "după a doua" {
+		t.Fatalf("found=%v content=%q, want the last edit of the sender", found, content)
+	}
+	var n int
+	if err := f.store.db.QueryRow(`SELECT COUNT(*) FROM scheduled_edits`).Scan(&n); err != nil || n != 0 {
+		t.Fatalf("kept edits left behind: %d (err %v)", n, err)
+	}
+
+	// Once revealed, edits take the normal road.
+	if f.h.holdEdit(editEvent("EDIT3", "MSG20", "x", sender, false, 1_797_000_400_000)) {
+		t.Fatal("kept an edit of a message that is already revealed")
+	}
+	// Not a scheduled message at all.
+	if f.h.holdEdit(editEvent("EDIT4", "OTHER", "x", sender, false, 1_797_000_400_000)) {
+		t.Fatal("kept an edit of an ordinary message")
+	}
+}
+
+func TestScheduledCancelDropsKeptEdits(t *testing.T) {
+	f := newSchedFixture(t)
+	sender := types.NewJID("111222333", types.HiddenUserServer)
+	evt := f.sealedEvent("MSG21", "rk-21", false, &waProto.Message{Conversation: proto.String("x")})
+	f.h.messageArrived(evt)
+	f.flush()
+	if !f.h.holdEdit(editEvent("EDIT5", "MSG21", "y", sender, false, 1_797_000_200_000)) {
+		t.Fatal("edit not kept")
+	}
+	f.h.cancelled("MSG21", evt.Info.Chat.String(), testSenderJID, false, true)
+	var n int
+	if err := f.store.db.QueryRow(`SELECT COUNT(*) FROM scheduled_edits`).Scan(&n); err != nil || n != 0 {
+		t.Fatalf("kept edits survive a cancellation: %d (err %v)", n, err)
+	}
+}
+
+// The key of our own message is in the database when the event handler returns, without
+// waiting for the worker: whatsmeow does not deliver the stanza a second time.
+func TestScheduledOwnKeyStoredBeforeHandlerReturns(t *testing.T) {
+	f := newSchedFixture(t)
+	block := make(chan struct{})
+	f.h.enqueue(func() { <-block }) // the worker is busy
+	defer close(block)
+	own := f.sealedEvent("MSG22", "rk-22", true, &waProto.Message{Conversation: proto.String("al meu")})
+	own.Info.MsgMetaInfo = types.MsgMetaInfo{ScheduledRevealKeyID: "rk-22", ScheduledRevealKey: f.key, ScheduledTime: time.Unix(1_797_000_900, 0)}
+	f.h.messageArrived(own)
+	var keyLen int
+	var released bool
+	if err := f.store.db.QueryRow(`SELECT length(reveal_key), released FROM scheduled_keys WHERE reveal_key_id = 'rk-22'`).Scan(&keyLen, &released); err != nil {
+		t.Fatalf("own key not stored synchronously: %v", err)
+	}
+	if keyLen != 32 || released {
+		t.Fatalf("key_len=%d released=%v, want 32 and not released", keyLen, released)
+	}
+}
+
+func TestMexShapeHidesUnknownNames(t *testing.T) {
+	got := mexShape([]byte(`{"data":{"xwa2_notify_scheduled_message_reveal":{"rkid":"a","40712345678":"x","chat_jid":"123@secret.example"},"40799999999@lid":{"a":1}}}`))
+	want := "xwa2_notify_scheduled_message_reveal{chat_jid=string(len=18)[server=other], rkid=string(len=1), other_fields=1} other_names=1"
+	if got != want {
+		t.Fatalf("got  %s\nwant %s", got, want)
+	}
+}
+
 func TestScheduledStoreFailureIsRetried(t *testing.T) {
 	f := newSchedFixture(t)
 	f.failStore = true
@@ -595,7 +706,7 @@ func TestScheduledTapOnlyDescribes(t *testing.T) {
 	logged := capture.all()
 	for _, want := range []string{
 		"raw mex NotificationScheduledMessageReveal: xwa2_notify_scheduled_message_reveal{chat_jid=string(len=23)[server=g.us], rk=string(len=43)[padding=false, url_chars=",
-		"rkid=string(len=4), st=number(digits=10)}",
+		"rkid=string(len=4), st=number(10 chars, integer=true)}",
 		"raw mex NotificationScheduledMessagePost: xwa2_notify_scheduled_message_post{rkid=string(len=4), status=string(len=7)}",
 		"raw scheduled meta: <key> content_bytes=32 (bytes=true), rkid_len=4, st_digits=10",
 	} {

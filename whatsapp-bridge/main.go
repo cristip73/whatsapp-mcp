@@ -1677,6 +1677,11 @@ func handleMessage(client *whatsmeow.Client, messageStore *MessageStore, sched *
 	// stored after it.
 	if pm := msg.Message.GetProtocolMessage(); sched != nil && pm != nil && pm.GetType() == waProto.ProtocolMessage_MESSAGE_EDIT {
 		sched.waitForReveal(pm.GetKey().GetID(), msg.Info.Chat.String())
+		// Still sealed (its key has not come yet): keep the edit for the reveal.
+		if sched.holdEdit(msg) {
+			storeLIDMappingsFromEvent(client, messageStore, msg.Info.MessageSource, logger)
+			return
+		}
 	}
 
 	_, _ = processMessage(client, messageStore, msg, logger)
