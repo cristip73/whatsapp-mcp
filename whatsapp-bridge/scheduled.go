@@ -35,6 +35,7 @@ package main
 import (
 	"crypto/aes"
 	"crypto/cipher"
+	"crypto/rand"
 	"database/sql"
 	"encoding/base64"
 	"encoding/hex"
@@ -65,6 +66,7 @@ const (
 	schedStatusFailed      = "failed"      // key arrived, payload did not open (see error)
 	schedStatusNotPosted   = "not_posted"  // our own scheduled message: the server reported a failure
 	schedStatusCancelled   = "cancelled"   // unscheduled by the sender before the reveal
+	schedStatusRevoked     = "revoked"     // deleted by the sender after the reveal
 )
 
 func (store *MessageStore) initScheduledTables() error {
@@ -105,7 +107,8 @@ type scheduledHandler struct {
 	logger waLog.Logger
 	// process stores a revealed message the way a normal one is stored (processMessage);
 	// it reports whether a row was written. Set by main before connecting.
-	process func(*events.Message) bool
+	// A non-nil error means the database refused the write: the reveal is tried again.
+	process func(*events.Message) (bool, error)
 
 	mu          sync.Mutex // one reveal at a time
 	work        chan func()
@@ -413,19 +416,95 @@ func (h *scheduledHandler) historyMessageArrived(chatJID, msgID, senderJID strin
 	}
 }
 
-// cancelled marks a sealed message as unscheduled (the sender revoked it before the reveal).
-func (h *scheduledHandler) cancelled(msgID, chatJID string) {
-	res, err := h.store.db.Exec(
-		`UPDATE scheduled_pending SET status = ? WHERE msg_id = ? AND chat_jid = ? AND status = ?`,
-		schedStatusCancelled, msgID, chatJID, schedStatusPending,
-	)
+// historyOwnPending holds one of our own scheduled messages that a history sync delivered in
+// clear before the server posted it. It is sealed with its own reveal key, exactly as it
+// would have arrived live, so the post notification opens it like any other. Returns false
+// when the message is not a pending one (no key, or its time has passed: then it was posted
+// and belongs in messages).
+func (h *scheduledHandler) historyOwnPending(chatJID, msgID, ownJID string, inner *waProto.Message,
+	rkid string, rawKey []byte, scheduledTS int64) bool {
+	key := normalizeRevealKey(rawKey)
+	scheduledTS = normalizeUnixSeconds(scheduledTS)
+	if inner == nil || msgID == "" || rkid == "" || key == nil || scheduledTS == 0 {
+		return false
+	}
+	if time.Unix(scheduledTS, 0).Before(time.Now().Add(-2 * time.Minute)) {
+		return false
+	}
+	plain, err := proto.Marshal(inner)
 	if err != nil {
-		h.logger.Warnf("[scheduled] cannot mark %s in %s cancelled: %v", msgID, chatJID, err)
+		h.logger.Warnf("[scheduled] own pending history message %s in %s: %v", msgID, chatJID, err)
+		return false
+	}
+	block, err := aes.NewCipher(key)
+	if err != nil {
+		return false
+	}
+	gcm, err := cipher.NewGCM(block)
+	if err != nil {
+		return false
+	}
+	iv := make([]byte, gcm.NonceSize())
+	if _, err := rand.Read(iv); err != nil {
+		return false
+	}
+	if _, err := h.store.db.Exec(
+		`INSERT OR IGNORE INTO scheduled_pending
+		(msg_id, chat_jid, sender_jid, is_from_me, received_at, reveal_key_id, enc_payload, enc_iv, status)
+		VALUES (?, ?, ?, 1, ?, ?, ?, ?, ?)`,
+		msgID, chatJID, ownJID, time.Now(), rkid, gcm.Seal(nil, iv, plain, nil), iv, schedStatusPending,
+	); err != nil {
+		h.logger.Errorf("[scheduled] FAILED to hold own pending history message %s in %s: %v", msgID, chatJID, err)
+		return false // better stored early than lost
+	}
+	h.logger.Infof("[scheduled] own scheduled message %s in %s from history held until it is posted (rkid=%s, st=%d)", msgID, chatJID, rkid, scheduledTS)
+	h.enqueue(func() { h.keyArrived(rkid, key, scheduledTS, chatJID, "history", false) })
+	return true
+}
+
+// cancelled handles the sender taking a scheduled message back (MESSAGE_UNSCHEDULE, or a
+// revoke naming it). Only the sender of the sealed message may do it. It waits for a reveal
+// in progress: a message revealed in the meantime is removed again.
+func (h *scheduledHandler) cancelled(msgID, chatJID, bySenderJID string, byMe bool) {
+	h.mu.Lock()
+	defer h.mu.Unlock()
+
+	var senderJID, status string
+	var isFromMe bool
+	err := h.store.db.QueryRow(
+		`SELECT sender_jid, is_from_me, status FROM scheduled_pending WHERE msg_id = ? AND chat_jid = ?`, msgID, chatJID,
+	).Scan(&senderJID, &isFromMe, &status)
+	if err == sql.ErrNoRows {
 		return
 	}
-	if n, _ := res.RowsAffected(); n > 0 {
-		h.logger.Infof("[scheduled] sealed message %s in %s was unscheduled by its sender", msgID, chatJID)
+	if err != nil {
+		h.logger.Warnf("[scheduled] cannot read %s in %s for cancellation: %v", msgID, chatJID, err)
+		return
 	}
+	if isFromMe != byMe || (!isFromMe && !h.store.sameUser(senderJID, bySenderJID)) {
+		h.logger.Warnf("[scheduled] ignored cancellation of %s in %s: not from the sender of the scheduled message", msgID, chatJID)
+		return
+	}
+	newStatus := schedStatusCancelled
+	switch status {
+	case schedStatusPending, schedStatusFailed, schedStatusNotPosted:
+	case schedStatusRevealed, schedStatusUnsupported:
+		// Revealed already (possibly while this cancellation was waiting): take it out.
+		if err := h.store.DeleteMessageByID(msgID, chatJID); err != nil {
+			h.logger.Warnf("[scheduled] cannot remove revoked scheduled message %s in %s: %v", msgID, chatJID, err)
+			return
+		}
+		newStatus = schedStatusRevoked
+	default:
+		return
+	}
+	if _, err := h.store.db.Exec(
+		`UPDATE scheduled_pending SET status = ? WHERE msg_id = ? AND chat_jid = ?`, newStatus, msgID, chatJID,
+	); err != nil {
+		h.logger.Warnf("[scheduled] cannot mark %s in %s %s: %v", msgID, chatJID, newStatus, err)
+		return
+	}
+	h.logger.Infof("[scheduled] scheduled message %s in %s taken back by its sender (%s)", msgID, chatJID, newStatus)
 }
 
 // ---------------------------------------------------------------------------------------------
@@ -564,9 +643,13 @@ func (h *scheduledHandler) tryReveal(rkid string) {
 
 	for _, r := range sealed {
 		status, errText := h.reveal(r, key, scheduledTS)
+		if status == schedStatusPending {
+			continue // the database refused the message: left pending, retried on the next connect
+		}
+		// h.mu is held since the rows were read, so the status is still pending here.
 		if _, err := h.store.db.Exec(
-			`UPDATE scheduled_pending SET status = ?, error = ?, revealed_at = ? WHERE msg_id = ? AND chat_jid = ?`,
-			status, errText, time.Now(), r.msgID, r.chatJID,
+			`UPDATE scheduled_pending SET status = ?, error = ?, revealed_at = ? WHERE msg_id = ? AND chat_jid = ? AND status = ?`,
+			status, errText, time.Now(), r.msgID, r.chatJID, schedStatusPending,
 		); err != nil {
 			h.logger.Warnf("[scheduled] cannot update status of %s in %s: %v", r.msgID, r.chatJID, err)
 		}
@@ -643,7 +726,12 @@ func (h *scheduledHandler) reveal(r sealedRow, key []byte, scheduledTS int64) (s
 	if h.process == nil {
 		return fail(fmt.Errorf("bridge not ready"))
 	}
-	if h.process(evt) {
+	stored, err := h.process(evt)
+	if err != nil {
+		h.logger.Errorf("[scheduled] message %s in %s opened but NOT stored: %v (left pending, retried on the next connect)", r.msgID, r.chatJID, err)
+		return schedStatusPending, nil
+	}
+	if stored {
 		h.logger.Infof("[scheduled] message %s in %s revealed and stored (from_me=%v, shown at %s)",
 			r.msgID, r.chatJID, r.isFromMe, evt.Info.Timestamp.Format("2006-01-02 15:04:05"))
 		return schedStatusRevealed, nil

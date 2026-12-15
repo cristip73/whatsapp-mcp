@@ -43,6 +43,8 @@ type schedFixture struct {
 	store *MessageStore
 	key   []byte
 	iv    []byte
+	// failStore makes the next reveals fail the way a locked database does.
+	failStore bool
 }
 
 func newSchedFixture(t *testing.T) *schedFixture {
@@ -53,8 +55,12 @@ func newSchedFixture(t *testing.T) *schedFixture {
 	}
 	t.Cleanup(func() { store.Close() })
 	h := newScheduledHandler(store, waLog.Noop)
+	fx := &schedFixture{t: t, h: h, store: store, key: make([]byte, 32), iv: []byte("123456789012")}
 	// Same storing as processMessage, without the client-dependent chat name lookup.
-	h.process = func(evt *events.Message) bool {
+	h.process = func(evt *events.Message) (bool, error) {
+		if fx.failStore {
+			return false, fmt.Errorf("database is locked")
+		}
 		chat := evt.Info.Chat.String()
 		if inner := evt.Message.GetAssociatedChildMessage().GetMessage(); inner != nil {
 			evt.Message = inner
@@ -62,7 +68,7 @@ func newSchedFixture(t *testing.T) *schedFixture {
 		content := extractTextContent(evt.Message)
 		mediaType, filename, url, mk, sha, encSha, length := extractMediaInfo(evt.Message, evt.Info.ID)
 		if content == "" && mediaType == "" {
-			return false
+			return false, nil
 		}
 		if err := store.StoreChat(chat, chat, evt.Info.Timestamp); err != nil {
 			t.Fatal(err)
@@ -71,13 +77,12 @@ func newSchedFixture(t *testing.T) *schedFixture {
 			evt.Info.IsFromMe, mediaType, filename, url, mk, sha, encSha, length); err != nil {
 			t.Fatal(err)
 		}
-		return true
+		return true, nil
 	}
-	key := make([]byte, 32)
-	for i := range key {
-		key[i] = byte(i + 1)
+	for i := range fx.key {
+		fx.key[i] = byte(i + 1)
 	}
-	return &schedFixture{t: t, h: h, store: store, key: key, iv: []byte("123456789012")}
+	return fx
 }
 
 // flush waits until everything queued so far has run.
@@ -276,12 +281,26 @@ func TestScheduledWrongKeyKeepsPayload(t *testing.T) {
 	}
 }
 
+const testSenderJID = "111222333@lid"
+
 func TestScheduledCancelledAndRedelivery(t *testing.T) {
 	f := newSchedFixture(t)
 	evt := f.sealedEvent("MSG6", "rk-6", false, &waProto.Message{Conversation: proto.String("x")})
+	chat := evt.Info.Chat.String()
 	f.h.messageArrived(evt)
 	f.h.messageArrived(evt) // redelivered: must not fail or duplicate
-	f.h.cancelled("MSG6", evt.Info.Chat.String())
+
+	// Someone else in the group names the message: ignored.
+	f.h.cancelled("MSG6", chat, "999@lid", false)
+	if got := f.status("MSG6"); got != schedStatusPending {
+		t.Fatalf("a stranger cancelled the message: status = %s", got)
+	}
+	f.h.cancelled("MSG6", chat, testSenderJID, true) // "from me" for a message that is not ours
+	if got := f.status("MSG6"); got != schedStatusPending {
+		t.Fatalf("a from_me cancellation applied to someone else's message: status = %s", got)
+	}
+
+	f.h.cancelled("MSG6", chat, testSenderJID, false)
 	f.h.onNode(revealNode("rk-6", f.key, "1797000900"))
 	f.flush()
 	if _, _, _, found := f.stored("MSG6"); found {
@@ -289,6 +308,79 @@ func TestScheduledCancelledAndRedelivery(t *testing.T) {
 	}
 	if got := f.status("MSG6"); got != schedStatusCancelled {
 		t.Fatalf("status = %s, want cancelled", got)
+	}
+}
+
+// A revoke that lands after the reveal (or was waiting for one in progress) removes the
+// message again and does not get its status overwritten.
+func TestScheduledRevokeAfterRevealRemovesMessage(t *testing.T) {
+	f := newSchedFixture(t)
+	evt := f.sealedEvent("MSG9", "rk-9", false, &waProto.Message{Conversation: proto.String("x")})
+	f.h.messageArrived(evt)
+	f.h.onNode(revealNode("rk-9", f.key, "1797000900"))
+	f.flush()
+	if _, _, _, found := f.stored("MSG9"); !found {
+		t.Fatal("not revealed")
+	}
+	// The sender here is known by phone number in the event and by LID in the stored row.
+	if err := f.store.StoreLIDMapping(testSenderJID, "40700000001@s.whatsapp.net", "test"); err != nil {
+		t.Fatal(err)
+	}
+	f.h.cancelled("MSG9", evt.Info.Chat.String(), "40700000001:7@s.whatsapp.net", false)
+	if _, _, _, found := f.stored("MSG9"); found {
+		t.Fatal("revoked scheduled message still stored")
+	}
+	if got := f.status("MSG9"); got != schedStatusRevoked {
+		t.Fatalf("status = %s, want revoked", got)
+	}
+	f.h.tryReveal("rk-9")
+	if _, _, _, found := f.stored("MSG9"); found {
+		t.Fatal("a later reveal attempt resurrected the revoked message")
+	}
+}
+
+func TestScheduledStoreFailureIsRetried(t *testing.T) {
+	f := newSchedFixture(t)
+	f.failStore = true
+	f.h.messageArrived(f.sealedEvent("MSG10", "rk-10", false, &waProto.Message{Conversation: proto.String("revine")}))
+	f.h.onNode(revealNode("rk-10", f.key, "1797000900"))
+	f.flush()
+	if got := f.status("MSG10"); got != schedStatusPending {
+		t.Fatalf("status after a failed write = %s, want pending", got)
+	}
+	f.failStore = false
+	f.h.retryPending()
+	if content, _, _, found := f.stored("MSG10"); !found || content != "revine" {
+		t.Fatalf("not stored on retry (status %s)", f.status("MSG10"))
+	}
+}
+
+func TestScheduledOwnPendingFromHistory(t *testing.T) {
+	f := newSchedFixture(t)
+	chat := "40700000002@s.whatsapp.net"
+	inner := &waProto.Message{Conversation: proto.String("mâine la 9")}
+	st := time.Now().Add(time.Hour).Unix()
+
+	if !f.h.historyOwnPending(chat, "MSG11", "40720000000@s.whatsapp.net", inner, "rk-11", f.key, st) {
+		t.Fatal("own pending scheduled message not held")
+	}
+	f.flush()
+	if _, _, _, found := f.stored("MSG11"); found {
+		t.Fatal("own scheduled message from history stored as sent before the post")
+	}
+	f.h.onNode(postNode("rk-11", "SUCCESS"))
+	f.flush()
+	content, _, fromMe, found := f.stored("MSG11")
+	if !found || content != "mâine la 9" || !fromMe {
+		t.Fatalf("found=%v content=%q from_me=%v status=%s", found, content, fromMe, f.status("MSG11"))
+	}
+
+	// Already past its time, or without a key: not a pending one, the caller stores it.
+	if f.h.historyOwnPending(chat, "MSG12", "40720000000@s.whatsapp.net", inner, "rk-12", f.key, time.Now().Add(-time.Hour).Unix()) {
+		t.Fatal("held a message whose scheduled time has passed")
+	}
+	if f.h.historyOwnPending(chat, "MSG13", "40720000000@s.whatsapp.net", inner, "rk-13", nil, st) {
+		t.Fatal("held a message without a reveal key")
 	}
 }
 
@@ -401,6 +493,32 @@ func TestEditUpdatesOnlyTheSendersMessage(t *testing.T) {
 	}
 	if n, err := store.UpdateMessageContent("E1", chat, "111", false, "după"); err != nil || n != 1 {
 		t.Fatalf("legit edit not applied: n=%d err=%v", n, err)
+	}
+
+	// History sync stores group senders as full JIDs; the live edit has the bare user.
+	if err := store.StoreMessage("E2", chat, "222@lid", "a", ts, false, "", "", "", nil, nil, nil, 0); err != nil {
+		t.Fatal(err)
+	}
+	if n, _ := store.UpdateMessageContent("E2", chat, "222", false, "b"); n != 1 {
+		t.Fatal("edit rejected because the stored sender is a full JID")
+	}
+	// Same person, phone number now, LID then.
+	if err := store.StoreLIDMapping("222@lid", "40700000009@s.whatsapp.net", "test"); err != nil {
+		t.Fatal(err)
+	}
+	if n, _ := store.UpdateMessageContent("E2", chat, "40700000009", false, "c"); n != 1 {
+		t.Fatal("edit rejected across a LID / phone number change of the same person")
+	}
+	// Private chat: the peer is the only other sender, whatever shape its id has.
+	peer := "40700000003@s.whatsapp.net"
+	if err := store.StoreChat(peer, "p", ts); err != nil {
+		t.Fatal(err)
+	}
+	if err := store.StoreMessage("E3", peer, "40700000003", "a", ts, false, "image", "f.jpg", "u", nil, nil, nil, 0); err != nil {
+		t.Fatal(err)
+	}
+	if n, _ := store.UpdateMessageContent("E3", peer, "55555", false, ""); n != 1 {
+		t.Fatal("caption removal in a private chat not applied")
 	}
 	var content string
 	_ = store.db.QueryRow(`SELECT content FROM messages WHERE id = 'E1'`).Scan(&content)

@@ -36,6 +36,7 @@ import (
 	"github.com/nfnt/resize"
 	"go.mau.fi/whatsmeow"
 	waProto "go.mau.fi/whatsmeow/binary/proto"
+	"go.mau.fi/whatsmeow/proto/waE2E"
 	"go.mau.fi/whatsmeow/store/sqlstore"
 	"go.mau.fi/whatsmeow/types"
 	"go.mau.fi/whatsmeow/types/events"
@@ -194,15 +195,61 @@ func (store *MessageStore) StoreMessage(id, chatJID, sender, content string, tim
 	return err
 }
 
+// bareUser strips the server and device parts of a JID ("111:4@lid" -> "111"). The sender
+// column holds both shapes: history sync stores group senders as full JIDs, live messages as
+// the user part only.
+func bareUser(jid string) string {
+	if i := strings.IndexByte(jid, '@'); i >= 0 {
+		jid = jid[:i]
+	}
+	if i := strings.IndexAny(jid, ":."); i >= 0 {
+		jid = jid[:i]
+	}
+	return jid
+}
+
+// sameUser reports whether two sender values (bare users or full JIDs) are the same person:
+// equal user parts, or a LID and the phone number mapped to it in jid_mappings.
+func (store *MessageStore) sameUser(a, b string) bool {
+	ua, ub := bareUser(a), bareUser(b)
+	if ua == "" || ub == "" {
+		return false
+	}
+	if ua == ub {
+		return true
+	}
+	var one int
+	err := store.db.QueryRow(
+		`SELECT 1 FROM jid_mappings WHERE (lid_jid = ? AND pn_jid = ?) OR (lid_jid = ? AND pn_jid = ?) LIMIT 1`,
+		ua+"@lid", ub+"@s.whatsapp.net", ub+"@lid", ua+"@s.whatsapp.net",
+	).Scan(&one)
+	return err == nil
+}
+
 // UpdateMessageContent replaces the text of a stored message after its sender edited it.
 // The edit must come from whoever sent the original (anyone in a group can send an edit
-// protocol message naming somebody else's message; WhatsApp clients drop those too).
+// protocol message naming somebody else's message; WhatsApp clients drop those too). In a
+// private chat the only other sender is the peer, so from_me is enough there.
 // Returns the number of rows changed: 0 = unknown message or a different sender.
 func (store *MessageStore) UpdateMessageContent(id, chatJID, sender string, isFromMe bool, content string) (int64, error) {
-	res, err := store.db.Exec(
-		`UPDATE messages SET content = ? WHERE id = ? AND chat_jid = ? AND is_from_me = ? AND (is_from_me OR sender = ?)`,
-		content, id, chatJID, isFromMe, sender,
-	)
+	var storedSender sql.NullString
+	var storedFromMe bool
+	err := store.db.QueryRow(
+		`SELECT sender, is_from_me FROM messages WHERE id = ? AND chat_jid = ?`, id, chatJID,
+	).Scan(&storedSender, &storedFromMe)
+	if err == sql.ErrNoRows {
+		return 0, nil
+	}
+	if err != nil {
+		return 0, err
+	}
+	if storedFromMe != isFromMe {
+		return 0, nil
+	}
+	if !isFromMe && strings.HasSuffix(chatJID, "@"+types.GroupServer) && !store.sameUser(storedSender.String, sender) {
+		return 0, nil
+	}
+	res, err := store.db.Exec(`UPDATE messages SET content = ? WHERE id = ? AND chat_jid = ?`, content, id, chatJID)
 	if err != nil {
 		return 0, err
 	}
@@ -1564,19 +1611,31 @@ func handleMessage(client *whatsmeow.Client, messageStore *MessageStore, sched *
 		msg.UnwrapRaw()
 	}
 
-	processMessage(client, messageStore, msg, logger)
+	// The sender took back a scheduled message: MESSAGE_UNSCHEDULE is what WhatsApp sends
+	// (WAWebGenerateProtocolUnscheduleMessageProto). It names the sealed message by its key.
+	if pm := msg.Message.GetProtocolMessage(); pm != nil && pm.GetType() == waE2E.ProtocolMessage_MESSAGE_UNSCHEDULE {
+		if sched != nil && pm.GetKey().GetID() != "" {
+			sched.cancelled(pm.GetKey().GetID(), msg.Info.Chat.String(), msg.Info.Sender.String(), msg.Info.IsFromMe)
+		}
+		return
+	}
 
-	// A revoke of a still-sealed scheduled message = its sender unscheduled it.
+	_, _ = processMessage(client, messageStore, msg, logger)
+
+	// A plain revoke naming a scheduled message: same outcome. Runs after processMessage
+	// (which deleted any stored copy) and waits for a reveal in progress, so a reveal
+	// that was mid-way cannot put the message back.
 	if sched != nil {
 		if pm := msg.Message.GetProtocolMessage(); pm != nil && pm.GetType() == waProto.ProtocolMessage_REVOKE && pm.GetKey().GetID() != "" {
-			sched.cancelled(pm.GetKey().GetID(), msg.Info.Chat.String())
+			sched.cancelled(pm.GetKey().GetID(), msg.Info.Chat.String(), msg.Info.Sender.String(), msg.Info.IsFromMe)
 		}
 	}
 }
 
-// processMessage stores one decoded message. It returns true when a row was written to
-// messages (false for revokes, edits and content the bridge does not store).
-func processMessage(client *whatsmeow.Client, messageStore *MessageStore, msg *events.Message, logger waLog.Logger) bool {
+// processMessage stores one decoded message. stored is true when a row was written to
+// messages (false for revokes, edits and content the bridge does not store). err is set only
+// when the database refused the write, so that the caller can try again later.
+func processMessage(client *whatsmeow.Client, messageStore *MessageStore, msg *events.Message, logger waLog.Logger) (stored bool, err error) {
 	// Save message to database
 	chatJID := msg.Info.Chat.String()
 	sender := msg.Info.Sender.User
@@ -1599,17 +1658,23 @@ func processMessage(client *whatsmeow.Client, messageStore *MessageStore, msg *e
 				logger.Infof("Revoked message %s removed from local DB", targetID)
 			}
 		}
-		return false
+		return false, nil
 	}
 
 	// An EDIT: replace the text of the stored message. Until 15 Dec 2026 edits were skipped
 	// as "no text/media" and the database kept the text from before the edit.
 	if pm := msg.Message.GetProtocolMessage(); pm != nil && pm.GetType() == waProto.ProtocolMessage_MESSAGE_EDIT {
 		targetID := pm.GetKey().GetID()
-		newContent := extractTextContent(pm.GetEditedMessage())
-		if targetID == "" || newContent == "" {
-			logger.Infof("Skipped edit %s in %s: no target or no text, fields=%v", msg.Info.ID, chatJID, populatedFields(pm.GetEditedMessage()))
-			return false
+		edited := pm.GetEditedMessage()
+		if inner := edited.GetDocumentWithCaptionMessage().GetMessage(); inner != nil {
+			edited = inner // documents with a caption are edited inside this wrapper
+		}
+		newContent := extractTextContent(edited)
+		// An empty text is a real edit only for media: the caption was removed.
+		isMedia := edited.GetImageMessage() != nil || edited.GetVideoMessage() != nil || edited.GetDocumentMessage() != nil
+		if targetID == "" || (newContent == "" && !isMedia) {
+			logger.Infof("Skipped edit %s in %s: no target or no text, fields=%v", msg.Info.ID, chatJID, populatedFields(edited))
+			return false, nil
 		}
 		n, err := messageStore.UpdateMessageContent(targetID, chatJID, sender, msg.Info.IsFromMe, newContent)
 		switch {
@@ -1620,7 +1685,7 @@ func processMessage(client *whatsmeow.Client, messageStore *MessageStore, msg *e
 		default:
 			logger.Infof("Edited message %s in %s: content updated", targetID, chatJID)
 		}
-		return false
+		return false, nil
 	}
 
 	// Extract LID<->PN mappings from event metadata
@@ -1630,7 +1695,7 @@ func processMessage(client *whatsmeow.Client, messageStore *MessageStore, msg *e
 	name := GetChatName(client, messageStore, msg.Info.Chat, chatJID, nil, sender, logger)
 
 	// Update chat in database with the message timestamp (keeps last message time updated)
-	err := messageStore.StoreChat(chatJID, name, msg.Info.Timestamp)
+	err = messageStore.StoreChat(chatJID, name, msg.Info.Timestamp)
 	if err != nil {
 		logger.Warnf("Failed to store chat: %v", err)
 	}
@@ -1645,7 +1710,7 @@ func processMessage(client *whatsmeow.Client, messageStore *MessageStore, msg *e
 	// voice notes stopped arriving on 2026-09-11 and were dropped here without a trace.
 	if content == "" && mediaType == "" {
 		logger.Infof("Skipped message %s in %s (from_me=%v): no text/media, fields=%v", msg.Info.ID, chatJID, msg.Info.IsFromMe, populatedFields(msg.Message))
-		return false
+		return false, nil
 	}
 
 	// Store message in database
@@ -1667,7 +1732,7 @@ func processMessage(client *whatsmeow.Client, messageStore *MessageStore, msg *e
 
 	if err != nil {
 		logger.Warnf("Failed to store message: %v", err)
-		return false
+		return false, err
 	} else {
 		// Log message reception
 		timestamp := msg.Info.Timestamp.Format("2006-01-02 15:04:05")
@@ -1683,7 +1748,7 @@ func processMessage(client *whatsmeow.Client, messageStore *MessageStore, msg *e
 			fmt.Printf("[%s] %s %s: %s\n", timestamp, direction, sender, content)
 		}
 	}
-	return true
+	return true, nil
 }
 
 // DownloadMediaRequest represents the request body for the download media API
@@ -3203,7 +3268,7 @@ func main() {
 		logger.Errorf("Failed to create WhatsApp client")
 		return
 	}
-	sched.process = func(evt *events.Message) bool {
+	sched.process = func(evt *events.Message) (bool, error) {
 		return processMessage(client, messageStore, evt, logger)
 	}
 	// Ask the phone for messages this device could not get or decrypt. Until whatsmeow
@@ -3577,6 +3642,17 @@ func handleHistorySync(client *whatsmeow.Client, messageStore *MessageStore, sch
 						msg.Message.Message.GetConditionalRevealMessage(),
 						meta.GetRevealKeyID(), meta.GetRevealKey(), int64(meta.GetScheduledTime()))
 					continue
+				}
+
+				// One of our own scheduled messages, not posted yet: the phone sends it in
+				// clear, with the reveal key next to it (WAWebParseWebMessageInfoApi). Hold
+				// it until the server posts it instead of storing it as sent.
+				if sched != nil && msg.Message.GetKey().GetFromMe() && client.Store.ID != nil {
+					if meta := msg.Message.GetScheduledMessageMetadata(); meta != nil && sched.historyOwnPending(
+						chatJID, msg.Message.GetKey().GetID(), client.Store.ID.ToNonAD().String(),
+						msg.Message.Message, meta.GetRevealKeyID(), meta.GetRevealKey(), int64(meta.GetScheduledTime())) {
+						continue
+					}
 				}
 
 				// Extract text content
