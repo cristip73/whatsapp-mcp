@@ -471,10 +471,21 @@ func (h *scheduledHandler) historyOwnPending(chatJID, msgID, ownJID string, inne
 	return true
 }
 
-// cancelled handles the sender taking a scheduled message back (MESSAGE_UNSCHEDULE, or a
-// revoke naming it). Only the sender of the sealed message may do it. It waits for a reveal
-// in progress: a message revealed in the meantime is removed again.
-func (h *scheduledHandler) cancelled(msgID, chatJID, bySenderJID string, byMe bool) {
+// cancelled handles a scheduled message being taken back: MESSAGE_UNSCHEDULE (checkSender:
+// only the sender of the sealed message may unschedule it) or a plain revoke naming it (no
+// check, the same policy as revokes of stored messages). It runs after everything already
+// queued and waits for a reveal in progress: a message revealed in the meantime is removed
+// again, and one not revealed yet never will be.
+func (h *scheduledHandler) cancelled(msgID, chatJID, bySenderJID string, byMe, checkSender bool) {
+	// Most revokes name ordinary messages: nothing to wait for. A sealed message has its
+	// row from the moment its event was handled, so the row is there if it is one.
+	var one int
+	if h.store.db.QueryRow(
+		`SELECT 1 FROM scheduled_pending WHERE msg_id = ? AND chat_jid = ?`, msgID, chatJID,
+	).Scan(&one) != nil {
+		return
+	}
+	h.drain()
 	h.mu.Lock()
 	defer h.mu.Unlock()
 
@@ -490,7 +501,7 @@ func (h *scheduledHandler) cancelled(msgID, chatJID, bySenderJID string, byMe bo
 		h.logger.Warnf("[scheduled] cannot read %s in %s for cancellation: %v", msgID, chatJID, err)
 		return
 	}
-	if isFromMe != byMe || (!isFromMe && !h.store.sameUser(senderJID, bySenderJID)) {
+	if checkSender && (isFromMe != byMe || (!isFromMe && !h.store.sameUser(senderJID, bySenderJID))) {
 		h.logger.Warnf("[scheduled] ignored cancellation of %s in %s: not from the sender of the scheduled message", msgID, chatJID)
 		return
 	}
@@ -517,7 +528,20 @@ func (h *scheduledHandler) cancelled(msgID, chatJID, bySenderJID string, byMe bo
 	h.logger.Infof("[scheduled] scheduled message %s in %s taken back by its sender (%s)", msgID, chatJID, newStatus)
 }
 
-// waitForReveal returns once no reveal is in progress, if msgID is a scheduled message.
+// drain returns when the work queued so far (keys, posts, reveals) has run, or after a
+// timeout. Called from whatsmeow's event handler, never from the worker itself.
+func (h *scheduledHandler) drain() {
+	done := make(chan struct{})
+	h.enqueue(func() { close(done) })
+	select {
+	case <-done:
+	case <-time.After(90 * time.Second):
+		h.logger.Warnf("[scheduled] reveal queue still busy after 90 s; going on without waiting")
+	}
+}
+
+// waitForReveal returns once no reveal of msgID is queued or in progress, if msgID is a
+// scheduled message.
 func (h *scheduledHandler) waitForReveal(msgID, chatJID string) {
 	var one int
 	if msgID == "" || h.store.db.QueryRow(
@@ -525,6 +549,7 @@ func (h *scheduledHandler) waitForReveal(msgID, chatJID string) {
 	).Scan(&one) != nil {
 		return
 	}
+	h.drain()
 	h.mu.Lock()
 	h.mu.Unlock() //nolint:staticcheck // waiting is the point
 }

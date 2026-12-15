@@ -123,6 +123,13 @@ func NewMessageStore(storagePath string) (*MessageStore, error) {
 		CREATE INDEX IF NOT EXISTS idx_messages_sender ON messages(sender);
 		CREATE INDEX IF NOT EXISTS idx_chats_name ON chats(name);
 
+		CREATE TABLE IF NOT EXISTS message_edits (
+			msg_id TEXT NOT NULL,
+			chat_jid TEXT NOT NULL,
+			edit_ts INTEGER NOT NULL,
+			PRIMARY KEY (msg_id, chat_jid)
+		);
+
 		CREATE TABLE IF NOT EXISTS jid_mappings (
 			lid_jid TEXT PRIMARY KEY,
 			pn_jid TEXT NOT NULL UNIQUE,
@@ -208,34 +215,53 @@ func bareUser(jid string) string {
 	return jid
 }
 
+// jidNamespace returns "lid" or "pn" when the value says which kind of id it is, "" for a
+// bare user (the sender column of live messages).
+func jidNamespace(jid string) string {
+	switch {
+	case strings.HasSuffix(jid, "@"+types.HiddenUserServer):
+		return "lid"
+	case strings.HasSuffix(jid, "@"+types.DefaultUserServer):
+		return "pn"
+	}
+	return ""
+}
+
 // sameUser reports whether two sender values (bare users or full JIDs) are the same person:
-// equal user parts, or a LID and the phone number mapped to it in jid_mappings.
+// equal user parts in the same namespace, or a LID and the phone number mapped to it in
+// jid_mappings. Equal digits in different namespaces (a LID and a phone number) are two
+// different people unless the mapping says otherwise.
 func (store *MessageStore) sameUser(a, b string) bool {
 	ua, ub := bareUser(a), bareUser(b)
 	if ua == "" || ub == "" {
 		return false
 	}
-	if ua == ub {
+	na, nb := jidNamespace(a), jidNamespace(b)
+	if ua == ub && (na == "" || nb == "" || na == nb) {
 		return true
 	}
 	// Rows written before 15 Dec 2026 may carry a device ("111:7@lid"); match both shapes.
-	var one int
-	err := store.db.QueryRow(
-		`SELECT 1 FROM jid_mappings WHERE
-			((lid_jid = ? OR lid_jid LIKE ?) AND (pn_jid = ? OR pn_jid LIKE ?)) OR
-			((lid_jid = ? OR lid_jid LIKE ?) AND (pn_jid = ? OR pn_jid LIKE ?)) LIMIT 1`,
-		ua+"@lid", ua+":%@lid", ub+"@s.whatsapp.net", ub+":%@s.whatsapp.net",
-		ub+"@lid", ub+":%@lid", ua+"@s.whatsapp.net", ua+":%@s.whatsapp.net",
-	).Scan(&one)
-	return err == nil
+	mapped := func(lid, pn string) bool {
+		var one int
+		return store.db.QueryRow(
+			`SELECT 1 FROM jid_mappings WHERE (lid_jid = ? OR lid_jid LIKE ?) AND (pn_jid = ? OR pn_jid LIKE ?) LIMIT 1`,
+			lid+"@lid", lid+":%@lid", pn+"@s.whatsapp.net", pn+":%@s.whatsapp.net",
+		).Scan(&one) == nil
+	}
+	if (na == "" || na == "lid") && (nb == "" || nb == "pn") && mapped(ua, ub) {
+		return true
+	}
+	return (na == "" || na == "pn") && (nb == "" || nb == "lid") && mapped(ub, ua)
 }
 
 // UpdateMessageContent replaces the text of a stored message after its sender edited it.
 // The edit must come from whoever sent the original (anyone in a group can send an edit
 // protocol message naming somebody else's message; WhatsApp clients drop those too). In a
 // one-to-one chat the only other sender is the peer, so from_me is enough there.
-// Returns the number of rows changed: 0 = unknown message or a different sender.
-func (store *MessageStore) UpdateMessageContent(id, chatJID, sender string, isFromMe bool, content string) (int64, error) {
+// editTS (milliseconds) orders edits: one older than the edit already applied is dropped,
+// as WhatsApp Web does, so a late or redelivered edit cannot bring back an older text.
+// Returns the number of rows changed: 0 = unknown message, a different sender, or stale.
+func (store *MessageStore) UpdateMessageContent(id, chatJID, sender string, isFromMe bool, content string, editTS int64) (int64, error) {
 	var storedSender sql.NullString
 	var storedFromMe bool
 	err := store.db.QueryRow(
@@ -256,9 +282,26 @@ func (store *MessageStore) UpdateMessageContent(id, chatJID, sender string, isFr
 	if !isFromMe && !oneToOne && !store.sameUser(storedSender.String, sender) {
 		return 0, nil
 	}
+	var lastEdit int64
+	if err := store.db.QueryRow(
+		`SELECT edit_ts FROM message_edits WHERE msg_id = ? AND chat_jid = ?`, id, chatJID,
+	).Scan(&lastEdit); err != nil && err != sql.ErrNoRows {
+		return 0, err
+	}
+	if editTS > 0 && lastEdit > editTS {
+		return 0, nil
+	}
 	res, err := store.db.Exec(`UPDATE messages SET content = ? WHERE id = ? AND chat_jid = ?`, content, id, chatJID)
 	if err != nil {
 		return 0, err
+	}
+	if editTS > 0 {
+		if _, err := store.db.Exec(
+			`INSERT INTO message_edits (msg_id, chat_jid, edit_ts) VALUES (?, ?, ?)
+			ON CONFLICT(msg_id, chat_jid) DO UPDATE SET edit_ts = excluded.edit_ts`, id, chatJID, editTS,
+		); err != nil {
+			return 0, err
+		}
 	}
 	return res.RowsAffected()
 }
@@ -1624,13 +1667,14 @@ func handleMessage(client *whatsmeow.Client, messageStore *MessageStore, sched *
 		if sched != nil && pm.GetKey().GetID() != "" {
 			// The event may be the first to tell us this sender's LID <-> phone pair.
 			storeLIDMappingsFromEvent(client, messageStore, msg.Info.MessageSource, logger)
-			sched.cancelled(pm.GetKey().GetID(), msg.Info.Chat.String(), msg.Info.Sender.String(), msg.Info.IsFromMe)
+			sched.cancelled(pm.GetKey().GetID(), msg.Info.Chat.String(), msg.Info.Sender.String(), msg.Info.IsFromMe, true)
 		}
 		return
 	}
 
-	// An edit of a scheduled message that is being revealed right now: let the reveal
-	// finish, otherwise the edit finds no row and the original text is stored after it.
+	// An edit of a scheduled message that is being revealed right now, or whose reveal is
+	// queued: let it finish, otherwise the edit finds no row and the original text is
+	// stored after it.
 	if pm := msg.Message.GetProtocolMessage(); sched != nil && pm != nil && pm.GetType() == waProto.ProtocolMessage_MESSAGE_EDIT {
 		sched.waitForReveal(pm.GetKey().GetID(), msg.Info.Chat.String())
 	}
@@ -1639,10 +1683,12 @@ func handleMessage(client *whatsmeow.Client, messageStore *MessageStore, sched *
 
 	// A plain revoke naming a scheduled message: same outcome. Runs after processMessage
 	// (which deleted any stored copy) and waits for a reveal in progress, so a reveal
-	// that was mid-way cannot put the message back.
+	// that was mid-way, or is still queued, cannot put the message back. No sender check,
+	// exactly like the delete processMessage just did: a group admin may revoke somebody
+	// else's message, and refusing here would let the reveal restore what was deleted.
 	if sched != nil {
 		if pm := msg.Message.GetProtocolMessage(); pm != nil && pm.GetType() == waProto.ProtocolMessage_REVOKE && pm.GetKey().GetID() != "" {
-			sched.cancelled(pm.GetKey().GetID(), msg.Info.Chat.String(), msg.Info.Sender.String(), msg.Info.IsFromMe)
+			sched.cancelled(pm.GetKey().GetID(), msg.Info.Chat.String(), msg.Info.Sender.String(), msg.Info.IsFromMe, false)
 		}
 	}
 }
@@ -1654,6 +1700,10 @@ func processMessage(client *whatsmeow.Client, messageStore *MessageStore, msg *e
 	// Save message to database
 	chatJID := msg.Info.Chat.String()
 	sender := msg.Info.Sender.User
+
+	// Extract LID<->PN mappings from event metadata, first: the edit check below may need
+	// the pair this very event brings.
+	storeLIDMappingsFromEvent(client, messageStore, msg.Info.MessageSource, logger)
 
 	// One photo or video of an album arrives wrapped in associatedChildMessage (until
 	// 15 Dec 2026 skipped as "no text/media"). A revealed scheduled message can be wrapped
@@ -1676,10 +1726,6 @@ func processMessage(client *whatsmeow.Client, messageStore *MessageStore, msg *e
 		return false, nil
 	}
 
-	// Extract LID<->PN mappings from event metadata (before the edit check below, which
-	// may need the pair this very event brings).
-	storeLIDMappingsFromEvent(client, messageStore, msg.Info.MessageSource, logger)
-
 	// An EDIT: replace the text of the stored message. Until 15 Dec 2026 edits were skipped
 	// as "no text/media" and the database kept the text from before the edit.
 	if pm := msg.Message.GetProtocolMessage(); pm != nil && pm.GetType() == waProto.ProtocolMessage_MESSAGE_EDIT {
@@ -1695,12 +1741,16 @@ func processMessage(client *whatsmeow.Client, messageStore *MessageStore, msg *e
 			logger.Infof("Skipped edit %s in %s: no target or no text, fields=%v", msg.Info.ID, chatJID, populatedFields(edited))
 			return false, nil
 		}
-		n, err := messageStore.UpdateMessageContent(targetID, chatJID, sender, msg.Info.IsFromMe, newContent)
+		editTS := pm.GetTimestampMS()
+		if editTS == 0 {
+			editTS = msg.Info.Timestamp.UnixMilli()
+		}
+		n, err := messageStore.UpdateMessageContent(targetID, chatJID, msg.Info.Sender.ToNonAD().String(), msg.Info.IsFromMe, newContent, editTS)
 		switch {
 		case err != nil:
 			logger.Warnf("Failed to apply edit to message %s in %s: %v", targetID, chatJID, err)
 		case n == 0:
-			logger.Infof("Edit for message %s in %s not applied: message not in the database, or sent by someone else", targetID, chatJID)
+			logger.Infof("Edit for message %s in %s not applied: message not in the database, sent by someone else, or older than the edit already applied", targetID, chatJID)
 		default:
 			logger.Infof("Edited message %s in %s: content updated", targetID, chatJID)
 		}

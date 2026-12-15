@@ -291,16 +291,16 @@ func TestScheduledCancelledAndRedelivery(t *testing.T) {
 	f.h.messageArrived(evt) // redelivered: must not fail or duplicate
 
 	// Someone else in the group names the message: ignored.
-	f.h.cancelled("MSG6", chat, "999@lid", false)
+	f.h.cancelled("MSG6", chat, "999@lid", false, true)
 	if got := f.status("MSG6"); got != schedStatusPending {
 		t.Fatalf("a stranger cancelled the message: status = %s", got)
 	}
-	f.h.cancelled("MSG6", chat, testSenderJID, true) // "from me" for a message that is not ours
+	f.h.cancelled("MSG6", chat, testSenderJID, true, true) // "from me" for a message that is not ours
 	if got := f.status("MSG6"); got != schedStatusPending {
 		t.Fatalf("a from_me cancellation applied to someone else's message: status = %s", got)
 	}
 
-	f.h.cancelled("MSG6", chat, testSenderJID, false)
+	f.h.cancelled("MSG6", chat, testSenderJID, false, true)
 	f.h.onNode(revealNode("rk-6", f.key, "1797000900"))
 	f.flush()
 	if _, _, _, found := f.stored("MSG6"); found {
@@ -326,7 +326,7 @@ func TestScheduledRevokeAfterRevealRemovesMessage(t *testing.T) {
 	if err := f.store.StoreLIDMapping(testSenderJID, "40700000001@s.whatsapp.net", "test"); err != nil {
 		t.Fatal(err)
 	}
-	f.h.cancelled("MSG9", evt.Info.Chat.String(), "40700000001:7@s.whatsapp.net", false)
+	f.h.cancelled("MSG9", evt.Info.Chat.String(), "40700000001:7@s.whatsapp.net", false, true)
 	if _, _, _, found := f.stored("MSG9"); found {
 		t.Fatal("revoked scheduled message still stored")
 	}
@@ -354,7 +354,7 @@ func TestScheduledCancelRemovesMessageLeftBehindByFailedStatusWrite(t *testing.T
 	if err := f.store.StoreMessage("MSG14", chat, "111222333", "x", ts, false, "", "", "", nil, nil, nil, 0); err != nil {
 		t.Fatal(err)
 	}
-	f.h.cancelled("MSG14", chat, testSenderJID, false)
+	f.h.cancelled("MSG14", chat, testSenderJID, false, true)
 	if _, _, _, found := f.stored("MSG14"); found {
 		t.Fatal("message left in the database after its sender took it back")
 	}
@@ -371,6 +371,62 @@ func TestScheduledMaterializedByHistory(t *testing.T) {
 	f.h.materialized("MSG15", evt.Info.Chat.String())
 	if got := f.status("MSG15"); got != schedStatusRevealed {
 		t.Fatalf("status = %s, want revealed", got)
+	}
+}
+
+// A group admin revokes a scheduled message whose reveal is already queued: the revoke was
+// honoured for the stored copy, so the reveal must not bring the message back.
+func TestScheduledRevokeByAdminBeatsQueuedReveal(t *testing.T) {
+	f := newSchedFixture(t)
+	evt := f.sealedEvent("MSG16", "rk-16", false, &waProto.Message{Conversation: proto.String("x")})
+	chat := evt.Info.Chat.String()
+	f.h.messageArrived(evt)
+	f.flush()
+	// Hold the worker, queue the key behind it, then revoke as someone else (checkSender=false).
+	release := make(chan struct{})
+	f.h.enqueue(func() { <-release })
+	f.h.onNode(revealNode("rk-16", f.key, "1797000900"))
+	cancelDone := make(chan struct{})
+	go func() { f.h.cancelled("MSG16", chat, "999@lid", false, false); close(cancelDone) }()
+	close(release)
+	<-cancelDone
+	f.flush()
+	if _, _, _, found := f.stored("MSG16"); found {
+		t.Fatal("a revoked scheduled message was restored by its queued reveal")
+	}
+	if got := f.status("MSG16"); got != schedStatusRevoked && got != schedStatusCancelled {
+		t.Fatalf("status = %s, want revoked or cancelled", got)
+	}
+	// The same person may not unschedule (checkSender=true) someone else's message.
+	evt2 := f.sealedEvent("MSG17", "rk-17", false, &waProto.Message{Conversation: proto.String("x")})
+	f.h.messageArrived(evt2)
+	f.h.cancelled("MSG17", chat, "999@lid", false, true)
+	if got := f.status("MSG17"); got != schedStatusPending {
+		t.Fatalf("a stranger unscheduled the message: status = %s", got)
+	}
+}
+
+// An edit that reaches the handler while the reveal is only queued must find the row.
+func TestScheduledEditWaitsForQueuedReveal(t *testing.T) {
+	f := newSchedFixture(t)
+	evt := f.sealedEvent("MSG18", "rk-18", false, &waProto.Message{Conversation: proto.String("înainte")})
+	chat := evt.Info.Chat.String()
+	f.h.messageArrived(evt)
+	f.flush()
+	release := make(chan struct{})
+	f.h.enqueue(func() { <-release })
+	f.h.onNode(revealNode("rk-18", f.key, "1797000900"))
+	waited := make(chan struct{})
+	go func() { f.h.waitForReveal("MSG18", chat); close(waited) }()
+	select {
+	case <-waited:
+		t.Fatal("waitForReveal returned while the reveal was still queued")
+	case <-time.After(100 * time.Millisecond):
+	}
+	close(release)
+	<-waited
+	if n, err := f.store.UpdateMessageContent("MSG18", chat, testSenderJID, false, "după", 1); err != nil || n != 1 {
+		t.Fatalf("edit after waiting not applied: n=%d err=%v", n, err)
 	}
 }
 
@@ -522,28 +578,43 @@ func TestEditUpdatesOnlyTheSendersMessage(t *testing.T) {
 	if err := store.StoreMessage("E1", chat, "111", "înainte", ts, false, "", "", "", nil, nil, nil, 0); err != nil {
 		t.Fatal(err)
 	}
-	if n, err := store.UpdateMessageContent("E1", chat, "999", false, "fals"); err != nil || n != 0 {
+	if n, err := store.UpdateMessageContent("E1", chat, "999", false, "fals", 0); err != nil || n != 0 {
 		t.Fatalf("edit from another sender applied: n=%d err=%v", n, err)
 	}
-	if n, err := store.UpdateMessageContent("E1", chat, "111", true, "fals"); err != nil || n != 0 {
+	if n, err := store.UpdateMessageContent("E1", chat, "111", true, "fals", 0); err != nil || n != 0 {
 		t.Fatalf("from_me edit applied to someone else's message: n=%d err=%v", n, err)
 	}
-	if n, err := store.UpdateMessageContent("E1", chat, "111", false, "după"); err != nil || n != 1 {
+	if n, err := store.UpdateMessageContent("E1", chat, "111", false, "după", 0); err != nil || n != 1 {
 		t.Fatalf("legit edit not applied: n=%d err=%v", n, err)
+	}
+
+	// Edits are ordered by their own timestamp: an older one arriving late is dropped.
+	if n, _ := store.UpdateMessageContent("E1", chat, "111@lid", false, "a doua", 2000); n != 1 {
+		t.Fatal("newer edit not applied")
+	}
+	if n, _ := store.UpdateMessageContent("E1", chat, "111@lid", false, "prima", 1000); n != 0 {
+		t.Fatal("an older edit overwrote a newer one")
+	}
+	// Equal digits in different namespaces are different people.
+	if err := store.StoreMessage("E5", chat, "40700000020@lid", "a", ts, false, "", "", "", nil, nil, nil, 0); err != nil {
+		t.Fatal(err)
+	}
+	if n, _ := store.UpdateMessageContent("E5", chat, "40700000020@s.whatsapp.net", false, "fals", 0); n != 0 {
+		t.Fatal("a phone number with the digits of someone's LID edited their message")
 	}
 
 	// History sync stores group senders as full JIDs; the live edit has the bare user.
 	if err := store.StoreMessage("E2", chat, "222@lid", "a", ts, false, "", "", "", nil, nil, nil, 0); err != nil {
 		t.Fatal(err)
 	}
-	if n, _ := store.UpdateMessageContent("E2", chat, "222", false, "b"); n != 1 {
+	if n, _ := store.UpdateMessageContent("E2", chat, "222", false, "b", 0); n != 1 {
 		t.Fatal("edit rejected because the stored sender is a full JID")
 	}
 	// Same person, phone number now, LID then.
 	if err := store.StoreLIDMapping("222@lid", "40700000009@s.whatsapp.net", "test"); err != nil {
 		t.Fatal(err)
 	}
-	if n, _ := store.UpdateMessageContent("E2", chat, "40700000009", false, "c"); n != 1 {
+	if n, _ := store.UpdateMessageContent("E2", chat, "40700000009", false, "c", 0); n != 1 {
 		t.Fatal("edit rejected across a LID / phone number change of the same person")
 	}
 	// A mapping row written with a device suffix (as the bridge did until 15 Dec 2026).
@@ -553,7 +624,7 @@ func TestEditUpdatesOnlyTheSendersMessage(t *testing.T) {
 	if err := store.StoreLIDMapping("333:12@lid", "40700000010:12@s.whatsapp.net", "test"); err != nil {
 		t.Fatal(err)
 	}
-	if n, _ := store.UpdateMessageContent("E4", chat, "40700000010", false, "b"); n != 1 {
+	if n, _ := store.UpdateMessageContent("E4", chat, "40700000010", false, "b", 0); n != 1 {
 		t.Fatal("edit rejected: mapping row with a device suffix not matched")
 	}
 	// status@broadcast holds statuses of many people under one chat: sender is checked.
@@ -564,7 +635,7 @@ func TestEditUpdatesOnlyTheSendersMessage(t *testing.T) {
 	if err := store.StoreMessage("S1", statusChat, "40700000011", "al Alicei", ts, false, "", "", "", nil, nil, nil, 0); err != nil {
 		t.Fatal(err)
 	}
-	if n, _ := store.UpdateMessageContent("S1", statusChat, "40700000012", false, "fals"); n != 0 {
+	if n, _ := store.UpdateMessageContent("S1", statusChat, "40700000012", false, "fals", 0); n != 0 {
 		t.Fatal("another contact edited someone's status")
 	}
 	// One-to-one chat: the peer is the only other sender, whatever shape its id has.
@@ -575,12 +646,12 @@ func TestEditUpdatesOnlyTheSendersMessage(t *testing.T) {
 	if err := store.StoreMessage("E3", peer, "40700000003", "a", ts, false, "image", "f.jpg", "u", nil, nil, nil, 0); err != nil {
 		t.Fatal(err)
 	}
-	if n, _ := store.UpdateMessageContent("E3", peer, "55555", false, ""); n != 1 {
+	if n, _ := store.UpdateMessageContent("E3", peer, "55555", false, "", 0); n != 1 {
 		t.Fatal("caption removal in a private chat not applied")
 	}
 	var content string
 	_ = store.db.QueryRow(`SELECT content FROM messages WHERE id = 'E1'`).Scan(&content)
-	if content != "după" {
-		t.Fatalf("content = %q", content)
+	if content != "a doua" {
+		t.Fatalf("content = %q, want the newest edit", content)
 	}
 }
