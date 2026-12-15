@@ -150,6 +150,14 @@ Single file. All endpoints under `/api/` prefix on port 8080. Key routes:
 
 **Indexes**: `idx_messages_chat_timestamp` (chat_jid, timestamp), `idx_messages_sender` (sender), `idx_chats_name` (name)
 
+**scheduled_pending / scheduled_keys** (since 2026-12-15, `whatsapp-bridge/scheduled.go`): scheduled messages arrive sealed (`conditionalRevealMessage`) and are opened with a key the server sends at the scheduled time. `scheduled_pending` keeps the sealed payload per message (`status`: `pending`, `revealed`, `unsupported`, `failed`, `not_posted`, `cancelled`); `scheduled_keys` keeps reveal keys by `reveal_key_id`. A revealed message is a normal row in `messages`, timestamped at the scheduled time. Agents never read these two tables; they are for diagnosis.
+
+### Scheduled messages, in short
+
+- The sealed message comes as a normal `events.Message`; the key comes in `<notification type="mex"><update op_name="NotificationScheduledMessageReveal">`, which whatsmeow drops. The bridge reads received stanzas through the logger passed to `whatsmeow.NewClient` (whatsmeow calls `recvLog.Debugf("%s", node)` with the `*waBinary.Node`). **After a whatsmeow update, check the log for `node tap saw no stanzas`**: it means that call changed and keys are no longer captured (sealed payloads are still kept).
+- Our own scheduled messages carry the key in the stanza (`<meta type="scheduled_message">`); they are stored only after `NotificationScheduledMessagePost` reports `SUCCESS`.
+- `grep '\[scheduled\]'` in the bridge log shows every step.
+
 ## Important Notes
 
 - Go bridge must be running before using MCP server
