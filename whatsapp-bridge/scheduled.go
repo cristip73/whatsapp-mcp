@@ -24,10 +24,13 @@ package main
 // WAWebConditionalRevealPreProcessor, WAWebScheduledMsgRevealNotificationHandler,
 // WAWebScheduledMsgPostNotificationHandler, WAWebHandleMsgParser), read on 15 Dec 2026.
 //
-// whatsmeow (c9d56b9) has the protobuf only: its mex handler drops every notification that
-// is not a newsletter one, and message stanza children are not exposed. Both are read here
-// from the raw nodes whatsmeow hands to its "Recv" debug logger (nodeTapLogger), which
-// avoids carrying a fork.
+// Upstream whatsmeow has the protobuf only: its mex handler drops every notification that
+// is not a newsletter one, and message stanza children are not exposed. The bridge builds
+// against the fork cristip73/whatsmeow (branch scheduled-messages, see go.mod), which adds
+// events.ScheduledMessageReveal, events.ScheduledMessagePost, the stanza key in
+// MsgMetaInfo and DecryptConditionalRevealMessage. Until 15 Dec 2026 the same data was read
+// from the raw nodes whatsmeow hands to its "Recv" debug logger; that tap is still here,
+// for diagnostics only (nodeTapLogger).
 //
 // Nothing is thrown away: the sealed payload is kept in scheduled_pending from the moment
 // it arrives, so a message whose key is missed can still be opened later.
@@ -37,16 +40,17 @@ import (
 	"crypto/cipher"
 	"crypto/rand"
 	"database/sql"
-	"encoding/base64"
 	"encoding/hex"
 	"encoding/json"
 	"fmt"
+	"sort"
 	"strconv"
 	"strings"
 	"sync"
 	"sync/atomic"
 	"time"
 
+	"go.mau.fi/whatsmeow"
 	waBinary "go.mau.fi/whatsmeow/binary"
 	waProto "go.mau.fi/whatsmeow/binary/proto"
 	"go.mau.fi/whatsmeow/proto/waE2E"
@@ -136,11 +140,82 @@ func (h *scheduledHandler) enqueue(fn func()) {
 }
 
 // ---------------------------------------------------------------------------------------------
-// Raw node tap
+// Keys and posts, from whatsmeow events (fork cristip73/whatsmeow, branch scheduled-messages)
+
+// revealEvent handles the key the server releases at the scheduled time.
+func (h *scheduledHandler) revealEvent(evt *events.ScheduledMessageReveal) {
+	rkid := evt.RevealKeyID
+	if rkid == "" || len(evt.RevealKey) != scheduledRevealKeyLen {
+		h.logger.Warnf("[scheduled] reveal notification without a usable key (rkid=%q, key_len=%d)", rkid, len(evt.RevealKey))
+		return
+	}
+	key := append([]byte(nil), evt.RevealKey...)
+	st := normalizeUnixSeconds(unixOrZero(evt.ScheduledTime))
+	chatJID := ""
+	if !evt.Chat.IsEmpty() {
+		chatJID = evt.Chat.String()
+	}
+	h.enqueue(func() {
+		h.logger.Infof("[scheduled] reveal key received (rkid=%s, chat=%s, st=%d)", rkid, chatJID, st)
+		h.keyArrived(rkid, key, st, chatJID, "reveal", true)
+	})
+}
+
+// postEvent handles the sender-side notification about one of our own scheduled messages.
+func (h *scheduledHandler) postEvent(evt *events.ScheduledMessagePost) {
+	rkid, status, ts := evt.RevealKeyID, evt.Status, unixOrZero(evt.Mex.Timestamp)
+	h.enqueue(func() {
+		h.logger.Infof("[scheduled] post notification (rkid=%s, status=%s)", rkid, status)
+		h.postArrived(rkid, status, ts)
+	})
+}
+
+// ownKeyArrived records the reveal key our own scheduled message carries in its stanza
+// (whatsmeow puts it in MsgMetaInfo). Not released: the message has not been posted yet.
+func (h *scheduledHandler) ownKeyArrived(info *types.MessageInfo) {
+	rkid := info.MsgMetaInfo.ScheduledRevealKeyID
+	if rkid == "" {
+		return
+	}
+	msgID := info.ID
+	key := normalizeRevealKey(info.MsgMetaInfo.ScheduledRevealKey)
+	st := normalizeUnixSeconds(unixOrZero(info.MsgMetaInfo.ScheduledTime))
+	h.enqueue(func() {
+		h.logger.Infof("[scheduled] own scheduled message %s: key in stanza (rkid=%s, st=%d, key_len=%d)", msgID, rkid, st, len(key))
+		h.keyArrived(rkid, key, st, "", "meta", false)
+	})
+}
+
+func unixOrZero(t time.Time) int64 {
+	if t.IsZero() {
+		return 0
+	}
+	return t.Unix()
+}
+
+// normalizeRevealKey accepts the key as 32 raw bytes or 64 hex characters (both are
+// accepted by WhatsApp Web's stanza parser). Anything else is returned empty.
+func normalizeRevealKey(raw []byte) []byte {
+	switch len(raw) {
+	case scheduledRevealKeyLen:
+		return append([]byte(nil), raw...)
+	case scheduledRevealKeyLen * 2:
+		if dec, err := hex.DecodeString(string(raw)); err == nil {
+			return dec
+		}
+	}
+	return nil
+}
+
+// ---------------------------------------------------------------------------------------------
+// Raw node tap: diagnostics only
+//
+// Nothing here decides anything. The tap names the server notifications it sees and logs the
+// shape (never the values) of scheduled-message stanzas, so a change on WhatsApp's side can
+// be told apart from a bug of ours.
 
 // nodeTapLogger wraps the logger given to whatsmeow.NewClient. whatsmeow logs every received
-// stanza as recvLog.Debugf("%s", node), node being a *waBinary.Node (client.go, handleFrame);
-// that single call is the only place a library user can see stanzas whatsmeow has no event for.
+// stanza as recvLog.Debugf("%s", node), node being a *waBinary.Node (client.go, handleFrame).
 type nodeTapLogger struct {
 	waLog.Logger
 	module string
@@ -166,10 +241,11 @@ func (h *scheduledHandler) tap(inner waLog.Logger) waLog.Logger {
 }
 
 // checkTap is called once connected: by then the <success> node (at least) went through the
-// tap. Zero means whatsmeow changed how it logs received nodes and reveal keys are not seen.
+// tap. Zero means whatsmeow changed how it logs received nodes; only the diagnostic lines
+// are lost, keys arrive through events.
 func (h *scheduledHandler) checkTap() {
 	if h.nodesSeen.Load() == 0 {
-		h.logger.Errorf("[scheduled] node tap saw no stanzas: reveal keys of scheduled messages will NOT be captured (whatsmeow changed its Recv logging?). Sealed messages are still kept in scheduled_pending.")
+		h.logger.Warnf("[scheduled] node tap saw no stanzas: the diagnostic lines about scheduled-message stanzas are off (whatsmeow changed its Recv logging?). Reveal keys are not affected, they arrive as events.")
 	}
 }
 
@@ -180,7 +256,7 @@ func attrText(v any) string {
 	return fmt.Sprint(v)
 }
 
-// onNode runs on whatsmeow's read loop: it only copies what it needs and returns.
+// onNode runs on whatsmeow's read loop: it only builds a short description and returns.
 func (h *scheduledHandler) onNode(node *waBinary.Node) {
 	h.nodesSeen.Add(1)
 	switch node.Tag {
@@ -198,8 +274,6 @@ func (h *scheduledHandler) onNode(node *waBinary.Node) {
 			}
 			return
 		}
-		from := attrText(node.Attrs["from"])
-		ts, _ := strconv.ParseInt(attrText(node.Attrs["t"]), 10, 64)
 		for _, child := range node.GetChildren() {
 			if child.Tag != "update" {
 				continue
@@ -210,145 +284,83 @@ func (h *scheduledHandler) onNode(node *waBinary.Node) {
 			}
 			op := attrText(child.Attrs["op_name"])
 			if !strings.Contains(op, "Schedul") && !strings.Contains(string(data), "scheduled_message") {
-				// Not ours. Name it once per kind: whatsmeow handles only newsletter ones
-				// and drops the rest without a trace, which is how reveal keys were lost.
 				if _, seen := h.otherMexOps.LoadOrStore(op, true); !seen {
 					h.logger.Infof("mex notification op_name=%s seen (not a scheduled-message one; logged once per start)", op)
 				}
 				continue
 			}
-			payload := append([]byte(nil), data...)
-			h.enqueue(func() { h.handleMex(op, from, ts, payload) })
+			shape := mexShape(data)
+			h.enqueue(func() { h.logger.Infof("[scheduled] raw mex %s: %s", op, shape) })
 		}
 	case "message":
 		meta, ok := node.GetOptionalChildByTag("meta")
 		if !ok || attrText(meta.Attrs["type"]) != scheduledMetaType {
 			return
 		}
-		msgID := attrText(node.Attrs["id"])
-		st, _ := strconv.ParseInt(attrText(meta.Attrs["st"]), 10, 64)
-		keyNode, ok := meta.GetOptionalChildByTag("key")
-		if !ok {
-			h.enqueue(func() {
-				h.logger.Infof("[scheduled] message %s: scheduled meta without a key (st=%d)", msgID, st)
-			})
-			return
+		shape := "no <key>"
+		if keyNode, ok := meta.GetOptionalChildByTag("key"); ok {
+			raw, isBytes := keyNode.Content.([]byte)
+			shape = fmt.Sprintf("<key> content_bytes=%d (bytes=%v), rkid_len=%d", len(raw), isBytes, len(attrText(keyNode.Attrs["rkid"])))
 		}
-		rkid := attrText(keyNode.Attrs["rkid"])
-		raw, _ := keyNode.Content.([]byte)
-		key := normalizeRevealKey(raw)
-		st = normalizeUnixSeconds(st)
-		h.enqueue(func() {
-			if rkid == "" {
-				return
-			}
-			h.logger.Infof("[scheduled] own scheduled message %s: key in stanza (rkid=%s, st=%d, key_len=%d)", msgID, rkid, st, len(key))
-			// Not released: the message is ours and has not been posted yet.
-			h.keyArrived(rkid, key, st, "", "meta", false)
-		})
+		st := attrText(meta.Attrs["st"])
+		h.enqueue(func() { h.logger.Infof("[scheduled] raw scheduled meta: %s, st_digits=%d", shape, len(st)) })
 	}
 }
 
-// normalizeRevealKey accepts the key as 32 raw bytes or 64 hex characters (both are
-// accepted by WhatsApp Web's stanza parser). Anything else is returned empty.
-func normalizeRevealKey(raw []byte) []byte {
-	switch len(raw) {
-	case scheduledRevealKeyLen:
-		return append([]byte(nil), raw...)
-	case scheduledRevealKeyLen * 2:
-		if dec, err := hex.DecodeString(string(raw)); err == nil {
-			return dec
-		}
+// mexShape describes the JSON of a scheduled-message mex notification without any of its
+// values: for each field its JSON kind and length, plus what tells base64 variants apart.
+func mexShape(payload []byte) string {
+	var p struct {
+		Data map[string]map[string]json.RawMessage `json:"data"`
 	}
-	return nil
-}
-
-func decodeRevealKeyB64(s string) ([]byte, error) {
-	s = strings.TrimSpace(s)
-	var lastErr error
-	for _, enc := range []*base64.Encoding{base64.RawURLEncoding, base64.URLEncoding, base64.RawStdEncoding, base64.StdEncoding} {
-		b, err := enc.DecodeString(s)
-		if err == nil {
-			if len(b) != scheduledRevealKeyLen {
-				return nil, fmt.Errorf("reveal key is %d bytes, want %d", len(b), scheduledRevealKeyLen)
-			}
-			return b, nil
-		}
-		lastErr = err
-	}
-	return nil, lastErr
-}
-
-// flexInt reads a JSON number or a numeric string (GraphQL sends 64-bit values either way).
-type flexInt int64
-
-func (f *flexInt) UnmarshalJSON(b []byte) error {
-	s := strings.Trim(strings.TrimSpace(string(b)), `"`)
-	if s == "" || s == "null" {
-		return nil
-	}
-	n, err := strconv.ParseInt(s, 10, 64)
-	if err != nil {
-		fl, ferr := strconv.ParseFloat(s, 64)
-		if ferr != nil {
-			return nil // unknown shape: leave zero rather than lose the notification
-		}
-		n = int64(fl)
-	}
-	*f = flexInt(n)
-	return nil
-}
-
-type mexScheduledPayload struct {
-	Data struct {
-		Reveal *struct {
-			ChatJID string  `json:"chat_jid"`
-			RK      string  `json:"rk"`
-			RKID    string  `json:"rkid"`
-			ST      flexInt `json:"st"`
-		} `json:"xwa2_notify_scheduled_message_reveal"`
-		Post *struct {
-			RKID   string `json:"rkid"`
-			Status string `json:"status"`
-		} `json:"xwa2_notify_scheduled_message_post"`
-	} `json:"data"`
-}
-
-func (h *scheduledHandler) handleMex(op, from string, notifTS int64, payload []byte) {
-	var p mexScheduledPayload
 	if err := json.Unmarshal(payload, &p); err != nil {
-		h.logger.Warnf("[scheduled] mex %s: cannot parse payload (%d bytes): %v", op, len(payload), err)
-		return
+		return fmt.Sprintf("unparsable (%d bytes)", len(payload))
 	}
+	var parts []string
+	for name, fields := range p.Data {
+		var fs []string
+		for field, raw := range fields {
+			fs = append(fs, field+"="+jsonValueShape(field, raw))
+		}
+		sort.Strings(fs)
+		parts = append(parts, name+"{"+strings.Join(fs, ", ")+"}")
+	}
+	sort.Strings(parts)
+	return strings.Join(parts, " ")
+}
+
+func jsonValueShape(field string, raw json.RawMessage) string {
+	text := strings.TrimSpace(string(raw))
 	switch {
-	case p.Data.Reveal != nil:
-		r := p.Data.Reveal
-		if r.RKID == "" || r.RK == "" {
-			h.logger.Warnf("[scheduled] reveal notification without rkid or rk (from=%s)", from)
-			return
+	case text == "null":
+		return "null"
+	case text == "true" || text == "false":
+		return "bool"
+	case strings.HasPrefix(text, `"`):
+		var v string
+		if json.Unmarshal(raw, &v) != nil {
+			return "string(?)"
 		}
-		key, err := decodeRevealKeyB64(r.RK)
-		if err != nil {
-			h.logger.Warnf("[scheduled] reveal notification rkid=%s: bad key: %v", r.RKID, err)
-			return
+		out := fmt.Sprintf("string(len=%d)", len(v))
+		switch field {
+		case "rk":
+			out += fmt.Sprintf("[padding=%v, url_chars=%v, std_chars=%v]",
+				strings.HasSuffix(v, "="), strings.ContainsAny(v, "-_"), strings.ContainsAny(v, "+/"))
+		case "st":
+			_, err := strconv.ParseInt(v, 10, 64)
+			out += fmt.Sprintf("[numeric=%v]", err == nil)
+		case "chat_jid":
+			if i := strings.LastIndex(v, "@"); i >= 0 {
+				out += "[server=" + v[i+1:] + "]"
+			}
 		}
-		st := normalizeUnixSeconds(int64(r.ST))
-		h.logger.Infof("[scheduled] reveal key received (rkid=%s, chat=%s, from=%s, st=%d)", r.RKID, r.ChatJID, from, st)
-		h.keyArrived(r.RKID, key, st, r.ChatJID, "reveal", true)
-	case p.Data.Post != nil:
-		h.logger.Infof("[scheduled] post notification (rkid=%s, status=%s)", p.Data.Post.RKID, p.Data.Post.Status)
-		h.postArrived(p.Data.Post.RKID, p.Data.Post.Status, notifTS)
+		return out
+	case strings.HasPrefix(text, "{"):
+		return "object"
+	case strings.HasPrefix(text, "["):
+		return "array"
 	default:
-		// A scheduled-message notification this code does not know: log its shape, not its values.
-		var generic struct {
-			Data map[string]json.RawMessage `json:"data"`
-		}
-		_ = json.Unmarshal(payload, &generic)
-		keys := make([]string, 0, len(generic.Data))
-		for k := range generic.Data {
-			keys = append(keys, k)
-		}
-		h.logger.Warnf("[scheduled] unhandled mex notification op_name=%s data_keys=%v", op, keys)
+		return fmt.Sprintf("number(digits=%d)", len(strings.TrimLeft(text, "-")))
 	}
 }
 
@@ -374,6 +386,8 @@ func (h *scheduledHandler) messageArrived(msg *events.Message) bool {
 	}
 	chatJID := msg.Info.Chat.String()
 	rkid := crm.GetRevealKeyID()
+	// Our own scheduled message carries its key in the stanza.
+	h.ownKeyArrived(&msg.Info)
 	if len(crm.GetEncPayload()) == 0 || len(crm.GetEncIV()) == 0 || rkid == "" {
 		h.logger.Warnf("[scheduled] sealed message %s in %s is missing fields (payload=%d, iv=%d, rkid=%q); not stored",
 			msg.Info.ID, chatJID, len(crm.GetEncPayload()), len(crm.GetEncIV()), rkid)
@@ -723,23 +737,12 @@ func (h *scheduledHandler) tryReveal(rkid string) {
 
 // openSealedPayload decrypts encPayload and returns the inner message.
 func openSealedPayload(key, iv, payload []byte) (*waProto.Message, error) {
-	block, err := aes.NewCipher(key)
-	if err != nil {
-		return nil, fmt.Errorf("reveal key: %w", err)
+	if len(key) != scheduledRevealKeyLen {
+		return nil, fmt.Errorf("reveal key is %d bytes, want %d", len(key), scheduledRevealKeyLen)
 	}
-	gcm, err := cipher.NewGCMWithNonceSize(block, len(iv))
-	if err != nil {
-		return nil, fmt.Errorf("iv of %d bytes: %w", len(iv), err)
-	}
-	plaintext, err := gcm.Open(nil, iv, payload, nil)
-	if err != nil {
-		return nil, fmt.Errorf("decrypt: %w", err)
-	}
-	var inner waProto.Message
-	if err := proto.Unmarshal(plaintext, &inner); err != nil {
-		return nil, fmt.Errorf("decode inner message: %w", err)
-	}
-	return &inner, nil
+	return whatsmeow.DecryptConditionalRevealMessage(&waE2E.Message{
+		ConditionalRevealMessage: &waE2E.ConditionalRevealMessage{EncPayload: payload, EncIV: iv},
+	}, key)
 }
 
 // revealTime picks the time the message is shown at: the scheduled time when known, never

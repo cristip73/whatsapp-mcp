@@ -5,8 +5,10 @@ import (
 	"crypto/cipher"
 	"encoding/base64"
 	"encoding/hex"
+	"encoding/json"
 	"fmt"
 	"strings"
+	"sync"
 	"testing"
 	"time"
 
@@ -133,6 +135,7 @@ func (f *schedFixture) status(id string) string {
 	return s
 }
 
+// revealNode / postNode build the mex notification the way the server sends it.
 func revealNode(rkid string, key []byte, st string) *waBinary.Node {
 	payload := fmt.Sprintf(`{"data":{"xwa2_notify_scheduled_message_reveal":{"rkid":%q,"rk":%q,"chat_jid":"120363000000000001@g.us","st":%s}}}`,
 		rkid, base64.RawURLEncoding.EncodeToString(key), st)
@@ -160,6 +163,36 @@ func postNode(rkid, status string) *waBinary.Node {
 	}
 }
 
+// deliver hands a mex notification to the handler as whatsmeow does: the JSON is decoded
+// into the event type (the fork's own parsing), then dispatched.
+func (f *schedFixture) deliver(node *waBinary.Node) {
+	f.t.Helper()
+	update := node.GetChildByTag("update")
+	var wrapper struct {
+		Data struct {
+			Reveal *events.ScheduledMessageReveal `json:"xwa2_notify_scheduled_message_reveal"`
+			Post   *events.ScheduledMessagePost   `json:"xwa2_notify_scheduled_message_post"`
+		} `json:"data"`
+	}
+	if err := json.Unmarshal(update.Content.([]byte), &wrapper); err != nil {
+		f.t.Fatalf("mex payload: %v", err)
+	}
+	mex := events.MexNotificationData{
+		Timestamp: node.AttrGetter().OptionalUnixTime("t"),
+		OpName:    update.AttrGetter().OptionalString("op_name"),
+	}
+	switch {
+	case wrapper.Data.Reveal != nil:
+		wrapper.Data.Reveal.Mex = mex
+		f.h.revealEvent(wrapper.Data.Reveal)
+	case wrapper.Data.Post != nil:
+		wrapper.Data.Post.Mex = mex
+		f.h.postEvent(wrapper.Data.Post)
+	default:
+		f.t.Fatal("not a scheduled-message notification")
+	}
+}
+
 func TestScheduledMessageThenKey(t *testing.T) {
 	f := newSchedFixture(t)
 	evt := f.sealedEvent("MSG1", "rk-1", false, &waProto.Message{Conversation: proto.String("Întrebarea zilei: ce ai mâncat?")})
@@ -175,9 +208,7 @@ func TestScheduledMessageThenKey(t *testing.T) {
 		t.Fatalf("status = %s, want pending", got)
 	}
 
-	// The key comes through the logger tap, exactly as whatsmeow hands nodes to recvLog.
-	logger := f.h.tap(waLog.Noop).Sub("Recv")
-	logger.Debugf("%s", revealNode("rk-1", f.key, "1797000900"))
+	f.deliver(revealNode("rk-1", f.key, "1797000900"))
 	f.flush()
 
 	content, ts, fromMe, found := f.stored("MSG1")
@@ -193,14 +224,11 @@ func TestScheduledMessageThenKey(t *testing.T) {
 	if got := f.status("MSG1"); got != schedStatusRevealed {
 		t.Fatalf("status = %s, want revealed", got)
 	}
-	if f.h.nodesSeen.Load() == 0 {
-		t.Fatal("tap did not count the node")
-	}
 }
 
 func TestScheduledKeyThenMessage(t *testing.T) {
 	f := newSchedFixture(t)
-	f.h.onNode(revealNode("rk-2", f.key, `"1797000900000"`)) // string, in milliseconds
+	f.deliver(revealNode("rk-2", f.key, `"1797000900000"`)) // string, in milliseconds
 	f.flush()
 
 	evt := f.sealedEvent("MSG2", "rk-2", false, &waProto.Message{
@@ -222,23 +250,20 @@ func TestScheduledOwnMessageWaitsForPost(t *testing.T) {
 	f := newSchedFixture(t)
 	st := time.Now().Add(-time.Minute).Unix()
 
-	// Our own scheduled message: the stanza carries the key, the payload is sealed.
-	f.h.onNode(&waBinary.Node{
-		Tag:   "message",
-		Attrs: waBinary.Attrs{"id": "MSG3", "from": "120363000000000001@g.us"},
-		Content: []waBinary.Node{
-			{Tag: "enc", Content: []byte{1, 2, 3}},
-			{Tag: "meta", Attrs: waBinary.Attrs{"type": "scheduled_message", "st": fmt.Sprint(st)},
-				Content: []waBinary.Node{{Tag: "key", Attrs: waBinary.Attrs{"rkid": "rk-3"}, Content: []byte(hex.EncodeToString(f.key))}}},
-		},
-	})
-	f.h.messageArrived(f.sealedEvent("MSG3", "rk-3", true, &waProto.Message{Conversation: proto.String("al meu")}))
+	// Our own scheduled message: the stanza carries the key (here as hex), the payload is sealed.
+	own := f.sealedEvent("MSG3", "rk-3", true, &waProto.Message{Conversation: proto.String("al meu")})
+	own.Info.MsgMetaInfo = types.MsgMetaInfo{
+		ScheduledRevealKeyID: "rk-3",
+		ScheduledRevealKey:   []byte(hex.EncodeToString(f.key)),
+		ScheduledTime:        time.Unix(st, 0),
+	}
+	f.h.messageArrived(own)
 	f.flush()
 	if _, _, _, found := f.stored("MSG3"); found {
 		t.Fatal("own scheduled message stored before the server posted it")
 	}
 
-	f.h.onNode(postNode("rk-3", "SUCCESS"))
+	f.deliver(postNode("rk-3", "SUCCESS"))
 	f.flush()
 	content, ts, fromMe, found := f.stored("MSG3")
 	if !found || content != "al meu" || !fromMe {
@@ -253,7 +278,7 @@ func TestScheduledOwnMessagePostFailure(t *testing.T) {
 	f := newSchedFixture(t)
 	f.h.keyArrived("rk-4", f.key, 0, "", "meta", false)
 	f.h.messageArrived(f.sealedEvent("MSG4", "rk-4", true, &waProto.Message{Conversation: proto.String("x")}))
-	f.h.onNode(postNode("rk-4", "FAILED"))
+	f.deliver(postNode("rk-4", "FAILED"))
 	f.flush()
 	if _, _, _, found := f.stored("MSG4"); found {
 		t.Fatal("stored a message the server did not post")
@@ -267,7 +292,7 @@ func TestScheduledWrongKeyKeepsPayload(t *testing.T) {
 	f := newSchedFixture(t)
 	f.h.messageArrived(f.sealedEvent("MSG5", "rk-5", false, &waProto.Message{Conversation: proto.String("x")}))
 	wrong := make([]byte, 32)
-	f.h.onNode(revealNode("rk-5", wrong, "1797000900"))
+	f.deliver(revealNode("rk-5", wrong, "1797000900"))
 	f.flush()
 	if _, _, _, found := f.stored("MSG5"); found {
 		t.Fatal("stored a message opened with the wrong key")
@@ -301,7 +326,7 @@ func TestScheduledCancelledAndRedelivery(t *testing.T) {
 	}
 
 	f.h.cancelled("MSG6", chat, testSenderJID, false, true)
-	f.h.onNode(revealNode("rk-6", f.key, "1797000900"))
+	f.deliver(revealNode("rk-6", f.key, "1797000900"))
 	f.flush()
 	if _, _, _, found := f.stored("MSG6"); found {
 		t.Fatal("an unscheduled message was revealed")
@@ -317,7 +342,7 @@ func TestScheduledRevokeAfterRevealRemovesMessage(t *testing.T) {
 	f := newSchedFixture(t)
 	evt := f.sealedEvent("MSG9", "rk-9", false, &waProto.Message{Conversation: proto.String("x")})
 	f.h.messageArrived(evt)
-	f.h.onNode(revealNode("rk-9", f.key, "1797000900"))
+	f.deliver(revealNode("rk-9", f.key, "1797000900"))
 	f.flush()
 	if _, _, _, found := f.stored("MSG9"); !found {
 		t.Fatal("not revealed")
@@ -385,7 +410,7 @@ func TestScheduledRevokeByAdminBeatsQueuedReveal(t *testing.T) {
 	// Hold the worker, queue the key behind it, then revoke as someone else (checkSender=false).
 	release := make(chan struct{})
 	f.h.enqueue(func() { <-release })
-	f.h.onNode(revealNode("rk-16", f.key, "1797000900"))
+	f.deliver(revealNode("rk-16", f.key, "1797000900"))
 	cancelDone := make(chan struct{})
 	go func() { f.h.cancelled("MSG16", chat, "999@lid", false, false); close(cancelDone) }()
 	close(release)
@@ -415,7 +440,7 @@ func TestScheduledEditWaitsForQueuedReveal(t *testing.T) {
 	f.flush()
 	release := make(chan struct{})
 	f.h.enqueue(func() { <-release })
-	f.h.onNode(revealNode("rk-18", f.key, "1797000900"))
+	f.deliver(revealNode("rk-18", f.key, "1797000900"))
 	waited := make(chan struct{})
 	go func() { f.h.waitForReveal("MSG18", chat); close(waited) }()
 	select {
@@ -434,7 +459,7 @@ func TestScheduledStoreFailureIsRetried(t *testing.T) {
 	f := newSchedFixture(t)
 	f.failStore = true
 	f.h.messageArrived(f.sealedEvent("MSG10", "rk-10", false, &waProto.Message{Conversation: proto.String("revine")}))
-	f.h.onNode(revealNode("rk-10", f.key, "1797000900"))
+	f.deliver(revealNode("rk-10", f.key, "1797000900"))
 	f.flush()
 	if got := f.status("MSG10"); got != schedStatusPending {
 		t.Fatalf("status after a failed write = %s, want pending", got)
@@ -459,7 +484,7 @@ func TestScheduledOwnPendingFromHistory(t *testing.T) {
 	if _, _, _, found := f.stored("MSG11"); found {
 		t.Fatal("own scheduled message from history stored as sent before the post")
 	}
-	f.h.onNode(postNode("rk-11", "SUCCESS"))
+	f.deliver(postNode("rk-11", "SUCCESS"))
 	f.flush()
 	content, _, fromMe, found := f.stored("MSG11")
 	if !found || content != "mâine la 9" || !fromMe {
@@ -487,7 +512,7 @@ func TestScheduledMediaWithCaptionAndAlbumChild(t *testing.T) {
 		},
 	}}}
 	f.h.messageArrived(f.sealedEvent("MSG7", "rk-7", false, img))
-	f.h.onNode(revealNode("rk-7", f.key, "1797000900"))
+	f.deliver(revealNode("rk-7", f.key, "1797000900"))
 	f.flush()
 	var content, mediaType string
 	if err := f.store.db.QueryRow(`SELECT content, media_type FROM messages WHERE id = 'MSG7'`).Scan(&content, &mediaType); err != nil {
@@ -503,7 +528,7 @@ func TestScheduledUnsupportedContentIsKept(t *testing.T) {
 	f.h.messageArrived(f.sealedEvent("MSG8", "rk-8", false, &waProto.Message{
 		LocationMessage: &waE2E.LocationMessage{DegreesLatitude: proto.Float64(44.4)},
 	}))
-	f.h.onNode(revealNode("rk-8", f.key, "1797000900"))
+	f.deliver(revealNode("rk-8", f.key, "1797000900"))
 	f.flush()
 	if got := f.status("MSG8"); got != schedStatusUnsupported {
 		t.Fatalf("status = %s, want unsupported", got)
@@ -515,21 +540,122 @@ func TestScheduledUnsupportedContentIsKept(t *testing.T) {
 	}
 }
 
-func TestScheduledTapIgnoresOtherNodes(t *testing.T) {
+// captureLogger keeps what was logged, to check what the tap writes.
+type captureLogger struct {
+	waLog.Logger
+	mu    sync.Mutex
+	lines []string
+}
+
+func (c *captureLogger) Infof(msg string, args ...any) {
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	c.lines = append(c.lines, fmt.Sprintf(msg, args...))
+}
+
+func (c *captureLogger) all() string {
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	return strings.Join(c.lines, "\n")
+}
+
+func TestScheduledTapOnlyDescribes(t *testing.T) {
 	f := newSchedFixture(t)
+	f.h.messageArrived(f.sealedEvent("MSG9", "rk-9", false, &waProto.Message{Conversation: proto.String("x")}))
+	f.flush()
+	capture := &captureLogger{Logger: waLog.Noop}
+	f.h.logger = capture // from here on, only what the tap writes
 	logger := f.h.tap(waLog.Noop)
-	// Not the Recv module, not a node, another notification type, a newsletter mex: all ignored.
-	logger.Sub("Send").Debugf("%s", revealNode("rk-9", f.key, "1"))
+
+	logger.Sub("Send").Debugf("%s", revealNode("rk-9", f.key, "1")) // not the Recv module
 	logger.Sub("Recv").Debugf("%s", "plain string")
 	logger.Sub("Recv").Debugf("%s", &waBinary.Node{Tag: "notification", Attrs: waBinary.Attrs{"type": "devices"}})
 	logger.Sub("Recv").Debugf("%s", &waBinary.Node{Tag: "notification", Attrs: waBinary.Attrs{"type": "mex"},
 		Content: []waBinary.Node{{Tag: "update", Attrs: waBinary.Attrs{"op_name": "NotificationNewsletterJoin"}, Content: []byte(`{"data":{}}`)}}})
 	logger.Sub("Recv").Debugf("%s", &waBinary.Node{Tag: "message", Attrs: waBinary.Attrs{"id": "X"},
 		Content: []waBinary.Node{{Tag: "meta", Attrs: waBinary.Attrs{"polltype": "creation"}}}})
+	// The real thing, through the tap: described, but the key is NOT taken from here.
+	logger.Sub("Recv").Debugf("%s", revealNode("rk-9", f.key, "1797000900"))
+	logger.Sub("Recv").Debugf("%s", postNode("rk-9", "SUCCESS"))
+	logger.Sub("Recv").Debugf("%s", &waBinary.Node{Tag: "message", Attrs: waBinary.Attrs{"id": "MSGSECRETID"},
+		Content: []waBinary.Node{{Tag: "meta", Attrs: waBinary.Attrs{"type": "scheduled_message", "st": "1797000900"},
+			Content: []waBinary.Node{{Tag: "key", Attrs: waBinary.Attrs{"rkid": "rk-9"}, Content: f.key}}}}})
 	f.flush()
+
 	var n int
 	if err := f.store.db.QueryRow(`SELECT COUNT(*) FROM scheduled_keys`).Scan(&n); err != nil || n != 0 {
-		t.Fatalf("keys stored from unrelated nodes: %d (err %v)", n, err)
+		t.Fatalf("the tap stored keys: %d (err %v)", n, err)
+	}
+	if got := f.status("MSG9"); got != schedStatusPending {
+		t.Fatalf("the tap revealed a message: status = %s", got)
+	}
+	if f.h.nodesSeen.Load() == 0 {
+		t.Fatal("tap did not count the nodes")
+	}
+	logged := capture.all()
+	for _, want := range []string{
+		"raw mex NotificationScheduledMessageReveal: xwa2_notify_scheduled_message_reveal{chat_jid=string(len=23)[server=g.us], rk=string(len=43)[padding=false, url_chars=",
+		"rkid=string(len=4), st=number(digits=10)}",
+		"raw mex NotificationScheduledMessagePost: xwa2_notify_scheduled_message_post{rkid=string(len=4), status=string(len=7)}",
+		"raw scheduled meta: <key> content_bytes=32 (bytes=true), rkid_len=4, st_digits=10",
+	} {
+		if !strings.Contains(logged, want) {
+			t.Fatalf("log is missing %q:\n%s", want, logged)
+		}
+	}
+	for _, secret := range []string{base64.RawURLEncoding.EncodeToString(f.key), "rk-9", "120363000000000001", "1797000900", "MSGSECRETID"} {
+		if strings.Contains(logged, secret) {
+			t.Fatalf("log shows a value (%q):\n%s", secret, logged)
+		}
+	}
+}
+
+func TestMexShapeVariants(t *testing.T) {
+	got := mexShape([]byte(`{"data":{"xwa2_notify_scheduled_message_reveal":{"rkid":"a","rk":"ab+/==","chat_jid":null,"st":"1797000900"}}}`))
+	want := "xwa2_notify_scheduled_message_reveal{chat_jid=null, rk=string(len=6)[padding=true, url_chars=false, std_chars=true], rkid=string(len=1), st=string(len=10)[numeric=true]}"
+	if got != want {
+		t.Fatalf("got  %s\nwant %s", got, want)
+	}
+	if got := mexShape([]byte(`not json`)); got != "unparsable (8 bytes)" {
+		t.Fatalf("got %s", got)
+	}
+}
+
+// The fork decodes the key leniently (padding optional, either alphabet) and takes the
+// scheduled time as a number or a string; a key of the wrong length is refused here.
+func TestScheduledRevealFormats(t *testing.T) {
+	key := make([]byte, 32)
+	for i := range key {
+		key[i] = byte(250 - i) // forces '-' / '_' vs '+' / '/' to differ between alphabets
+	}
+	i := 0
+	for name, enc := range map[string]*base64.Encoding{
+		"rawurl": base64.RawURLEncoding, "url": base64.URLEncoding, "rawstd": base64.RawStdEncoding, "std": base64.StdEncoding,
+	} {
+		for _, st := range []string{"1797000900", `"1797000900"`, "null"} {
+			i++
+			f := newSchedFixture(t)
+			f.key = key
+			id, rkid := fmt.Sprintf("FMT%d", i), fmt.Sprintf("rk-fmt-%d", i)
+			f.h.messageArrived(f.sealedEvent(id, rkid, false, &waProto.Message{Conversation: proto.String("x")}))
+			node := revealNode(rkid, key, st)
+			payload := strings.Replace(string(node.Content.([]waBinary.Node)[0].Content.([]byte)),
+				base64.RawURLEncoding.EncodeToString(key), enc.EncodeToString(key), 1)
+			node.Content.([]waBinary.Node)[0].Content = []byte(payload)
+			f.deliver(node)
+			f.flush()
+			if got := f.status(id); got != schedStatusRevealed {
+				t.Fatalf("%s, st=%s: status = %s", name, st, got)
+			}
+		}
+	}
+
+	f := newSchedFixture(t)
+	f.h.messageArrived(f.sealedEvent("SHORT", "rk-short", false, &waProto.Message{Conversation: proto.String("x")}))
+	f.deliver(revealNode("rk-short", key[:16], "1797000900"))
+	f.flush()
+	if got := f.status("SHORT"); got != schedStatusPending {
+		t.Fatalf("a 16-byte key was used: status = %s", got)
 	}
 }
 
@@ -543,24 +669,6 @@ func TestRevealTimeNeverInTheFuture(t *testing.T) {
 	}
 	if got := revealTime(0, now); !got.Equal(now) {
 		t.Fatalf("unknown scheduled time: %v", got)
-	}
-}
-
-func TestDecodeRevealKeyB64(t *testing.T) {
-	key := make([]byte, 32)
-	for i := range key {
-		key[i] = byte(250 - i) // forces '-' / '_' vs '+' / '/' to differ between alphabets
-	}
-	for name, enc := range map[string]*base64.Encoding{
-		"rawurl": base64.RawURLEncoding, "url": base64.URLEncoding, "rawstd": base64.RawStdEncoding, "std": base64.StdEncoding,
-	} {
-		got, err := decodeRevealKeyB64(enc.EncodeToString(key))
-		if err != nil || string(got) != string(key) {
-			t.Fatalf("%s: err=%v", name, err)
-		}
-	}
-	if _, err := decodeRevealKeyB64(base64.RawURLEncoding.EncodeToString(key[:16])); err == nil {
-		t.Fatal("accepted a 16-byte key")
 	}
 }
 

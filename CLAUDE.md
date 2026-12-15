@@ -154,8 +154,10 @@ Single file. All endpoints under `/api/` prefix on port 8080. Key routes:
 
 ### Scheduled messages, in short
 
-- The sealed message comes as a normal `events.Message`; the key comes in `<notification type="mex"><update op_name="NotificationScheduledMessageReveal">`, which whatsmeow drops. The bridge reads received stanzas through the logger passed to `whatsmeow.NewClient` (whatsmeow calls `recvLog.Debugf("%s", node)` with the `*waBinary.Node`). **After a whatsmeow update, check the log for `node tap saw no stanzas`**: it means that call changed and keys are no longer captured (sealed payloads are still kept).
-- Our own scheduled messages carry the key in the stanza (`<meta type="scheduled_message">`); they are stored only after `NotificationScheduledMessagePost` reports `SUCCESS`.
+- The sealed message comes as a normal `events.Message`; the key comes in `<notification type="mex"><update op_name="NotificationScheduledMessageReveal">`, which upstream whatsmeow drops. **The bridge builds against our fork** `cristip73/whatsmeow`, branch `scheduled-messages` (`replace` line in `whatsapp-bridge/go.mod`; local clone `~/CODE/whatsmeow`), which adds `events.ScheduledMessageReveal`, `events.ScheduledMessagePost`, the stanza key in `MsgMetaInfo` and `DecryptConditionalRevealMessage`. The same two commits are proposed upstream; once merged there, drop the `replace`.
+- **Updating whatsmeow** = rebase the fork branch on `upstream/main`, push it as new commits (never force-push over a commit `go.mod` points at), then `go mod edit -replace go.mau.fi/whatsmeow=github.com/cristip73/whatsmeow@<commit>` and `go mod tidy`.
+- Our own scheduled messages carry the key in the stanza (`<meta type="scheduled_message">`, exposed as `Info.MsgMetaInfo.ScheduledRevealKey`); they are stored only after `NotificationScheduledMessagePost` reports `SUCCESS`.
+- The logger tap from the first version (`nodeTapLogger`) is still there, for diagnostics only: it names server notifications once per start and logs the shape (never the values) of scheduled-message stanzas (`raw mex ...`, `raw scheduled meta ...`). `node tap saw no stanzas` in the log now means only that these lines are off.
 - `grep '\[scheduled\]'` in the bridge log shows every step.
 
 ## Important Notes

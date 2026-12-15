@@ -3326,8 +3326,8 @@ func main() {
 	}
 	defer messageStore.Close()
 
-	// Scheduled messages: their reveal keys come in stanzas whatsmeow has no event for, so
-	// the handler reads received nodes through the client's logger (scheduled.go).
+	// Scheduled messages: reveal keys and posts arrive as events (fork of whatsmeow, see
+	// scheduled.go). The logger tap only writes diagnostic lines.
 	sched := newScheduledHandler(messageStore, logger)
 	client := whatsmeow.NewClient(deviceStore, sched.tap(clientLog))
 	if client == nil {
@@ -3354,7 +3354,16 @@ func main() {
 			// Process history sync events
 			handleHistorySync(client, messageStore, sched, v, logger)
 
+		case *events.ScheduledMessageReveal:
+			sched.revealEvent(v)
+
+		case *events.ScheduledMessagePost:
+			sched.postEvent(v)
+
 		case *events.UndecryptableMessage:
+			// Keep the key of our own scheduled message even when its payload did not
+			// decrypt: the payload can still come back from the phone.
+			sched.ownKeyArrived(&v.Info)
 			// Otherwise invisible: the message never reaches handleMessage.
 			logger.Warnf("Undecryptable message %s in %s (from_me=%v, unavailable=%v, type=%q, fail_mode=%q)",
 				v.Info.ID, v.Info.Chat.String(), v.Info.IsFromMe, v.IsUnavailable, v.UnavailableType, v.DecryptFailMode)
