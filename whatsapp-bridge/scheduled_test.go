@@ -48,6 +48,8 @@ type schedFixture struct {
 	iv    []byte
 	// failStore makes the next reveals fail the way a locked database does.
 	failStore bool
+	// failEdits does the same for edits only.
+	failEdits bool
 }
 
 func newSchedFixture(t *testing.T) *schedFixture {
@@ -69,6 +71,9 @@ func newSchedFixture(t *testing.T) *schedFixture {
 			evt.Message = inner
 		}
 		if pm := evt.Message.GetProtocolMessage(); pm.GetType() == waProto.ProtocolMessage_MESSAGE_EDIT {
+			if fx.failEdits {
+				return false, fmt.Errorf("database is locked")
+			}
 			_, err := store.UpdateMessageContent(pm.GetKey().GetID(), chat, evt.Info.Sender.ToNonAD().String(), evt.Info.IsFromMe,
 				extractTextContent(pm.GetEditedMessage()), pm.GetTimestampMS())
 			return false, err
@@ -519,6 +524,63 @@ func TestScheduledEditBeforeRevealIsApplied(t *testing.T) {
 	// Not a scheduled message at all.
 	if f.h.holdEdit(editEvent("EDIT4", "OTHER", "x", sender, false, 1_797_000_400_000)) {
 		t.Fatal("kept an edit of an ordinary message")
+	}
+}
+
+// An edit the database refused is not thrown away: it is applied on the next connect.
+func TestScheduledKeptEditSurvivesStoreFailure(t *testing.T) {
+	f := newSchedFixture(t)
+	sender := types.NewJID("111222333", types.HiddenUserServer)
+	f.h.messageArrived(f.sealedEvent("MSG23", "rk-23", false, &waProto.Message{Conversation: proto.String("înainte")}))
+	f.flush()
+	if !f.h.holdEdit(editEvent("EDIT6", "MSG23", "după", sender, false, 1_797_000_200_000)) {
+		t.Fatal("edit not kept")
+	}
+	f.failEdits = true
+	f.deliver(revealNode("rk-23", f.key, "1797000900"))
+	f.flush()
+	if content, _, _, found := f.stored("MSG23"); !found || content != "înainte" {
+		t.Fatalf("found=%v content=%q", found, content)
+	}
+	var n int
+	if err := f.store.db.QueryRow(`SELECT COUNT(*) FROM scheduled_edits`).Scan(&n); err != nil || n != 1 {
+		t.Fatalf("the refused edit was dropped: %d left (err %v)", n, err)
+	}
+	f.failEdits = false
+	f.h.retryPending() // next connect
+	if content, _, _, _ := f.stored("MSG23"); content != "după" {
+		t.Fatalf("content = %q after the retry, want the edit", content)
+	}
+	if err := f.store.db.QueryRow(`SELECT COUNT(*) FROM scheduled_edits`).Scan(&n); err != nil || n != 0 {
+		t.Fatalf("applied edit left behind: %d (err %v)", n, err)
+	}
+}
+
+// The message reaches messages through a history sync (text from before the edit): the
+// kept edit is applied there too.
+func TestScheduledKeptEditAppliedWhenMaterializedByHistory(t *testing.T) {
+	f := newSchedFixture(t)
+	sender := types.NewJID("111222333", types.HiddenUserServer)
+	evt := f.sealedEvent("MSG24", "rk-24", false, &waProto.Message{Conversation: proto.String("înainte")})
+	chat := evt.Info.Chat.String()
+	f.h.messageArrived(evt)
+	f.flush()
+	if !f.h.holdEdit(editEvent("EDIT7", "MSG24", "după", sender, false, 1_797_000_200_000)) {
+		t.Fatal("edit not kept")
+	}
+	if err := f.store.StoreChat(chat, chat, evt.Info.Timestamp); err != nil {
+		t.Fatal(err)
+	}
+	if err := f.store.StoreMessage("MSG24", chat, sender.User, "înainte", evt.Info.Timestamp, false, "", "", "", nil, nil, nil, 0); err != nil {
+		t.Fatal(err)
+	}
+	f.h.materialized("MSG24", chat)
+	if content, _, _, _ := f.stored("MSG24"); content != "după" {
+		t.Fatalf("content = %q, want the kept edit", content)
+	}
+	var n int
+	if err := f.store.db.QueryRow(`SELECT COUNT(*) FROM scheduled_edits`).Scan(&n); err != nil || n != 0 {
+		t.Fatalf("kept edit left behind: %d (err %v)", n, err)
 	}
 }
 

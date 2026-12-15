@@ -1754,6 +1754,7 @@ func processMessage(client *whatsmeow.Client, messageStore *MessageStore, msg *e
 		switch {
 		case err != nil:
 			logger.Warnf("Failed to apply edit to message %s in %s: %v", targetID, chatJID, err)
+			return false, err // an edit kept for a scheduled message is tried again (applyHeldEdits)
 		case n == 0:
 			logger.Infof("Edit for message %s in %s not applied: message not in the database, sent by someone else, or older than the edit already applied", targetID, chatJID)
 		default:

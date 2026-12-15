@@ -621,8 +621,11 @@ func (h *scheduledHandler) waitForReveal(msgID, chatJID string) {
 func (h *scheduledHandler) holdEdit(msg *events.Message) bool {
 	targetID := msg.Message.GetProtocolMessage().GetKey().GetID()
 	chatJID := msg.Info.Chat.String()
-	if targetID == "" {
-		return false
+	var one int
+	if targetID == "" || h.store.db.QueryRow(
+		`SELECT 1 FROM scheduled_pending WHERE msg_id = ? AND chat_jid = ?`, targetID, chatJID,
+	).Scan(&one) != nil {
+		return false // not a scheduled message: nothing to wait for
 	}
 	h.mu.Lock()
 	defer h.mu.Unlock()
@@ -650,7 +653,10 @@ func (h *scheduledHandler) holdEdit(msg *events.Message) bool {
 }
 
 // applyHeldEdits runs the edits kept by holdEdit through the normal message processing,
-// oldest first. Called with h.mu held, right after msgID was stored.
+// oldest first. Called with h.mu held, once msgID is stored and marked revealed. An edit the
+// database refused stays in scheduled_edits and is tried again on the next connect
+// (retryHeldEdits); anything else (applied, or refused for good: wrong sender, older than
+// the edit already applied) is removed.
 func (h *scheduledHandler) applyHeldEdits(msgID, chatJID string) {
 	rows, err := h.store.db.Query(
 		`SELECT edit_id, sender_jid, is_from_me, received_at, message FROM scheduled_edits
@@ -712,7 +718,47 @@ func (h *scheduledHandler) materialized(msgID, chatJID string) {
 	if err == nil {
 		if n, _ := res.RowsAffected(); n > 0 {
 			h.logger.Infof("[scheduled] message %s in %s arrived in clear through history sync; no longer waiting for its key", msgID, chatJID)
+			// The copy from history may predate an edit that was kept for the reveal.
+			h.mu.Lock()
+			h.applyHeldEdits(msgID, chatJID)
+			h.mu.Unlock()
 		}
+	}
+}
+
+// retryHeldEdits applies kept edits whose message is already revealed (the bridge stopped
+// between the reveal and the edits, or the database refused an edit), and forgets the ones
+// whose message was taken back. Called at startup, after retryPending's reveals.
+func (h *scheduledHandler) retryHeldEdits() {
+	h.mu.Lock()
+	defer h.mu.Unlock()
+	if _, err := h.store.db.Exec(
+		`DELETE FROM scheduled_edits WHERE EXISTS (
+			SELECT 1 FROM scheduled_pending p
+			WHERE p.msg_id = scheduled_edits.target_msg_id AND p.chat_jid = scheduled_edits.chat_jid AND p.status IN (?, ?))`,
+		schedStatusCancelled, schedStatusRevoked,
+	); err != nil {
+		h.logger.Warnf("[scheduled] cannot drop kept edits of taken-back messages: %v", err)
+	}
+	rows, err := h.store.db.Query(
+		`SELECT DISTINCT e.target_msg_id, e.chat_jid FROM scheduled_edits e
+		JOIN scheduled_pending p ON p.msg_id = e.target_msg_id AND p.chat_jid = e.chat_jid
+		WHERE p.status = ?`, schedStatusRevealed,
+	)
+	if err != nil {
+		h.logger.Warnf("[scheduled] cannot list kept edits: %v", err)
+		return
+	}
+	var targets [][2]string
+	for rows.Next() {
+		var t [2]string
+		if rows.Scan(&t[0], &t[1]) == nil {
+			targets = append(targets, t)
+		}
+	}
+	rows.Close()
+	for _, t := range targets {
+		h.applyHeldEdits(t[0], t[1])
 	}
 }
 
@@ -803,6 +849,7 @@ func (h *scheduledHandler) retryPending() {
 	for _, rkid := range rkids {
 		h.tryReveal(rkid)
 	}
+	h.retryHeldEdits()
 	var waiting int
 	if h.store.db.QueryRow(`SELECT COUNT(*) FROM scheduled_pending WHERE status = ?`, schedStatusPending).Scan(&waiting) == nil && waiting > 0 {
 		h.logger.Infof("[scheduled] %d sealed message(s) waiting for their reveal key", waiting)
@@ -867,7 +914,10 @@ func (h *scheduledHandler) tryReveal(rkid string) {
 			`UPDATE scheduled_pending SET status = ?, error = ?, revealed_at = ? WHERE msg_id = ? AND chat_jid = ? AND status = ?`,
 			status, errText, time.Now(), r.msgID, r.chatJID, schedStatusPending,
 		); err != nil {
+			// Still pending: the next connect reveals it again and applies the kept edits
+			// then. Applying them now would let that reveal put the old text back.
 			h.logger.Warnf("[scheduled] cannot update status of %s in %s: %v", r.msgID, r.chatJID, err)
+			continue
 		}
 		if status == schedStatusRevealed {
 			h.applyHeldEdits(r.msgID, r.chatJID)
