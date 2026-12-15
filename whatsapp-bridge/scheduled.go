@@ -114,6 +114,7 @@ type scheduledHandler struct {
 	work        chan func()
 	nodesSeen   atomic.Int64
 	otherMexOps sync.Map // op_name -> true, mex notifications already named in the log
+	otherNotifs sync.Map // "type <child>..." -> true, other notifications already named
 }
 
 func newScheduledHandler(store *MessageStore, logger waLog.Logger) *scheduledHandler {
@@ -185,6 +186,16 @@ func (h *scheduledHandler) onNode(node *waBinary.Node) {
 	switch node.Tag {
 	case "notification":
 		if attrText(node.Attrs["type"]) != "mex" {
+			// Name each kind of server notification once per start (type and child tags,
+			// never content): if WhatsApp moves the reveal key to another notification,
+			// this line is how it gets found.
+			kind := attrText(node.Attrs["type"])
+			for _, child := range node.GetChildren() {
+				kind += " <" + child.Tag + ">"
+			}
+			if _, seen := h.otherNotifs.LoadOrStore(kind, true); !seen {
+				h.logger.Infof("server notification seen: type=%s (logged once per start)", kind)
+			}
 			return
 		}
 		from := attrText(node.Attrs["from"])
@@ -419,16 +430,14 @@ func (h *scheduledHandler) historyMessageArrived(chatJID, msgID, senderJID strin
 // historyOwnPending holds one of our own scheduled messages that a history sync delivered in
 // clear before the server posted it. It is sealed with its own reveal key, exactly as it
 // would have arrived live, so the post notification opens it like any other. Returns false
-// when the message is not a pending one (no key, or its time has passed: then it was posted
-// and belongs in messages).
+// when the metadata is incomplete (the caller then stores the message as usual). There is no
+// age cutoff, as in WhatsApp Web: metadata on a message means it is still scheduled, and a
+// message whose time passed without a post (failed, cancelled) must not show up as sent.
 func (h *scheduledHandler) historyOwnPending(chatJID, msgID, ownJID string, inner *waProto.Message,
 	rkid string, rawKey []byte, scheduledTS int64) bool {
 	key := normalizeRevealKey(rawKey)
 	scheduledTS = normalizeUnixSeconds(scheduledTS)
 	if inner == nil || msgID == "" || rkid == "" || key == nil || scheduledTS == 0 {
-		return false
-	}
-	if time.Unix(scheduledTS, 0).Before(time.Now().Add(-2 * time.Minute)) {
 		return false
 	}
 	plain, err := proto.Marshal(inner)
@@ -489,13 +498,14 @@ func (h *scheduledHandler) cancelled(msgID, chatJID, bySenderJID string, byMe bo
 	switch status {
 	case schedStatusPending, schedStatusFailed, schedStatusNotPosted:
 	case schedStatusRevealed, schedStatusUnsupported:
-		// Revealed already (possibly while this cancellation was waiting): take it out.
-		if err := h.store.DeleteMessageByID(msgID, chatJID); err != nil {
-			h.logger.Warnf("[scheduled] cannot remove revoked scheduled message %s in %s: %v", msgID, chatJID, err)
-			return
-		}
 		newStatus = schedStatusRevoked
 	default:
+		return
+	}
+	// Remove the stored copy whatever the status says: a reveal may have written the message
+	// and then failed (or crashed) before recording it, leaving the row pending.
+	if err := h.store.DeleteMessageByID(msgID, chatJID); err != nil {
+		h.logger.Warnf("[scheduled] cannot remove taken-back scheduled message %s in %s: %v", msgID, chatJID, err)
 		return
 	}
 	if _, err := h.store.db.Exec(
@@ -505,6 +515,36 @@ func (h *scheduledHandler) cancelled(msgID, chatJID, bySenderJID string, byMe bo
 		return
 	}
 	h.logger.Infof("[scheduled] scheduled message %s in %s taken back by its sender (%s)", msgID, chatJID, newStatus)
+}
+
+// waitForReveal returns once no reveal is in progress, if msgID is a scheduled message.
+func (h *scheduledHandler) waitForReveal(msgID, chatJID string) {
+	var one int
+	if msgID == "" || h.store.db.QueryRow(
+		`SELECT 1 FROM scheduled_pending WHERE msg_id = ? AND chat_jid = ?`, msgID, chatJID,
+	).Scan(&one) != nil {
+		return
+	}
+	h.mu.Lock()
+	h.mu.Unlock() //nolint:staticcheck // waiting is the point
+}
+
+// materialized records that a scheduled message reached messages by another road (a history
+// sync delivered it in clear, i.e. after it was posted), so it is not waited for any more.
+func (h *scheduledHandler) materialized(msgID, chatJID string) {
+	if msgID == "" {
+		return
+	}
+	res, err := h.store.db.Exec(
+		`UPDATE scheduled_pending SET status = ?, revealed_at = ?, error = 'stored from history sync'
+		WHERE msg_id = ? AND chat_jid = ? AND status = ?`,
+		schedStatusRevealed, time.Now(), msgID, chatJID, schedStatusPending,
+	)
+	if err == nil {
+		if n, _ := res.RowsAffected(); n > 0 {
+			h.logger.Infof("[scheduled] message %s in %s arrived in clear through history sync; no longer waiting for its key", msgID, chatJID)
+		}
+	}
 }
 
 // ---------------------------------------------------------------------------------------------

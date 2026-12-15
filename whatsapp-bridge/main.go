@@ -218,10 +218,14 @@ func (store *MessageStore) sameUser(a, b string) bool {
 	if ua == ub {
 		return true
 	}
+	// Rows written before 15 Dec 2026 may carry a device ("111:7@lid"); match both shapes.
 	var one int
 	err := store.db.QueryRow(
-		`SELECT 1 FROM jid_mappings WHERE (lid_jid = ? AND pn_jid = ?) OR (lid_jid = ? AND pn_jid = ?) LIMIT 1`,
-		ua+"@lid", ub+"@s.whatsapp.net", ub+"@lid", ua+"@s.whatsapp.net",
+		`SELECT 1 FROM jid_mappings WHERE
+			((lid_jid = ? OR lid_jid LIKE ?) AND (pn_jid = ? OR pn_jid LIKE ?)) OR
+			((lid_jid = ? OR lid_jid LIKE ?) AND (pn_jid = ? OR pn_jid LIKE ?)) LIMIT 1`,
+		ua+"@lid", ua+":%@lid", ub+"@s.whatsapp.net", ub+":%@s.whatsapp.net",
+		ub+"@lid", ub+":%@lid", ua+"@s.whatsapp.net", ua+":%@s.whatsapp.net",
 	).Scan(&one)
 	return err == nil
 }
@@ -229,7 +233,7 @@ func (store *MessageStore) sameUser(a, b string) bool {
 // UpdateMessageContent replaces the text of a stored message after its sender edited it.
 // The edit must come from whoever sent the original (anyone in a group can send an edit
 // protocol message naming somebody else's message; WhatsApp clients drop those too). In a
-// private chat the only other sender is the peer, so from_me is enough there.
+// one-to-one chat the only other sender is the peer, so from_me is enough there.
 // Returns the number of rows changed: 0 = unknown message or a different sender.
 func (store *MessageStore) UpdateMessageContent(id, chatJID, sender string, isFromMe bool, content string) (int64, error) {
 	var storedSender sql.NullString
@@ -246,7 +250,10 @@ func (store *MessageStore) UpdateMessageContent(id, chatJID, sender string, isFr
 	if storedFromMe != isFromMe {
 		return 0, nil
 	}
-	if !isFromMe && strings.HasSuffix(chatJID, "@"+types.GroupServer) && !store.sameUser(storedSender.String, sender) {
+	// Only a one-to-one chat has a single possible other sender. Groups, status@broadcast
+	// and anything else hold messages of several people under one chat.
+	oneToOne := strings.HasSuffix(chatJID, "@"+types.DefaultUserServer) || strings.HasSuffix(chatJID, "@"+types.HiddenUserServer)
+	if !isFromMe && !oneToOne && !store.sameUser(storedSender.String, sender) {
 		return 0, nil
 	}
 	res, err := store.db.Exec(`UPDATE messages SET content = ? WHERE id = ? AND chat_jid = ?`, content, id, chatJID)
@@ -1571,7 +1578,7 @@ func storeLIDMappingsFromEvent(client *whatsmeow.Client, store *MessageStore, sr
 		} else {
 			continue
 		}
-		if err := store.StoreLIDMapping(lid.String(), pn.String(), "event_alt"); err != nil {
+		if err := store.StoreLIDMapping(lid.ToNonAD().String(), pn.ToNonAD().String(), "event_alt"); err != nil {
 			logger.Warnf("LID mapping from event alt %s -> %s: %v", lid, pn, err)
 		}
 	}
@@ -1615,9 +1622,17 @@ func handleMessage(client *whatsmeow.Client, messageStore *MessageStore, sched *
 	// (WAWebGenerateProtocolUnscheduleMessageProto). It names the sealed message by its key.
 	if pm := msg.Message.GetProtocolMessage(); pm != nil && pm.GetType() == waE2E.ProtocolMessage_MESSAGE_UNSCHEDULE {
 		if sched != nil && pm.GetKey().GetID() != "" {
+			// The event may be the first to tell us this sender's LID <-> phone pair.
+			storeLIDMappingsFromEvent(client, messageStore, msg.Info.MessageSource, logger)
 			sched.cancelled(pm.GetKey().GetID(), msg.Info.Chat.String(), msg.Info.Sender.String(), msg.Info.IsFromMe)
 		}
 		return
+	}
+
+	// An edit of a scheduled message that is being revealed right now: let the reveal
+	// finish, otherwise the edit finds no row and the original text is stored after it.
+	if pm := msg.Message.GetProtocolMessage(); sched != nil && pm != nil && pm.GetType() == waProto.ProtocolMessage_MESSAGE_EDIT {
+		sched.waitForReveal(pm.GetKey().GetID(), msg.Info.Chat.String())
 	}
 
 	_, _ = processMessage(client, messageStore, msg, logger)
@@ -1661,6 +1676,10 @@ func processMessage(client *whatsmeow.Client, messageStore *MessageStore, msg *e
 		return false, nil
 	}
 
+	// Extract LID<->PN mappings from event metadata (before the edit check below, which
+	// may need the pair this very event brings).
+	storeLIDMappingsFromEvent(client, messageStore, msg.Info.MessageSource, logger)
+
 	// An EDIT: replace the text of the stored message. Until 15 Dec 2026 edits were skipped
 	// as "no text/media" and the database kept the text from before the edit.
 	if pm := msg.Message.GetProtocolMessage(); pm != nil && pm.GetType() == waProto.ProtocolMessage_MESSAGE_EDIT {
@@ -1687,9 +1706,6 @@ func processMessage(client *whatsmeow.Client, messageStore *MessageStore, msg *e
 		}
 		return false, nil
 	}
-
-	// Extract LID<->PN mappings from event metadata
-	storeLIDMappingsFromEvent(client, messageStore, msg.Info.MessageSource, logger)
 
 	// Get appropriate chat name (pass nil for conversation since we don't have one for regular messages)
 	name := GetChatName(client, messageStore, msg.Info.Chat, chatJID, nil, sender, logger)
@@ -3728,6 +3744,9 @@ func handleHistorySync(client *whatsmeow.Client, messageStore *MessageStore, sch
 					logger.Warnf("Failed to store history message: %v", err)
 				} else {
 					syncedCount++
+					if sched != nil {
+						sched.materialized(msgID, chatJID)
+					}
 					// Log successful message storage
 					if mediaType != "" {
 						logger.Infof("Stored message: [%s] %s -> %s: [%s: %s] %s",

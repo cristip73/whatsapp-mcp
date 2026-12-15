@@ -339,6 +339,41 @@ func TestScheduledRevokeAfterRevealRemovesMessage(t *testing.T) {
 	}
 }
 
+// The message was written but its status was not (database error or crash in between): an
+// unschedule must still remove it.
+func TestScheduledCancelRemovesMessageLeftBehindByFailedStatusWrite(t *testing.T) {
+	f := newSchedFixture(t)
+	evt := f.sealedEvent("MSG14", "rk-14", false, &waProto.Message{Conversation: proto.String("x")})
+	chat := evt.Info.Chat.String()
+	f.h.messageArrived(evt)
+	f.flush()
+	ts := time.Unix(1_797_000_900, 0)
+	if err := f.store.StoreChat(chat, chat, ts); err != nil {
+		t.Fatal(err)
+	}
+	if err := f.store.StoreMessage("MSG14", chat, "111222333", "x", ts, false, "", "", "", nil, nil, nil, 0); err != nil {
+		t.Fatal(err)
+	}
+	f.h.cancelled("MSG14", chat, testSenderJID, false)
+	if _, _, _, found := f.stored("MSG14"); found {
+		t.Fatal("message left in the database after its sender took it back")
+	}
+	if got := f.status("MSG14"); got != schedStatusCancelled {
+		t.Fatalf("status = %s, want cancelled", got)
+	}
+}
+
+func TestScheduledMaterializedByHistory(t *testing.T) {
+	f := newSchedFixture(t)
+	evt := f.sealedEvent("MSG15", "rk-15", false, &waProto.Message{Conversation: proto.String("x")})
+	f.h.messageArrived(evt)
+	f.flush()
+	f.h.materialized("MSG15", evt.Info.Chat.String())
+	if got := f.status("MSG15"); got != schedStatusRevealed {
+		t.Fatalf("status = %s, want revealed", got)
+	}
+}
+
 func TestScheduledStoreFailureIsRetried(t *testing.T) {
 	f := newSchedFixture(t)
 	f.failStore = true
@@ -375,10 +410,12 @@ func TestScheduledOwnPendingFromHistory(t *testing.T) {
 		t.Fatalf("found=%v content=%q from_me=%v status=%s", found, content, fromMe, f.status("MSG11"))
 	}
 
-	// Already past its time, or without a key: not a pending one, the caller stores it.
-	if f.h.historyOwnPending(chat, "MSG12", "40720000000@s.whatsapp.net", inner, "rk-12", f.key, time.Now().Add(-time.Hour).Unix()) {
-		t.Fatal("held a message whose scheduled time has passed")
+	// Past its time but still carrying the metadata: not posted (failed or cancelled), so
+	// it is held too, never stored as sent.
+	if !f.h.historyOwnPending(chat, "MSG12", "40720000000@s.whatsapp.net", inner, "rk-12", f.key, time.Now().Add(-time.Hour).Unix()) {
+		t.Fatal("a scheduled message past its time was handed back to be stored as sent")
 	}
+	// Without a key: not a pending one, the caller stores it.
 	if f.h.historyOwnPending(chat, "MSG13", "40720000000@s.whatsapp.net", inner, "rk-13", nil, st) {
 		t.Fatal("held a message without a reveal key")
 	}
@@ -509,7 +546,28 @@ func TestEditUpdatesOnlyTheSendersMessage(t *testing.T) {
 	if n, _ := store.UpdateMessageContent("E2", chat, "40700000009", false, "c"); n != 1 {
 		t.Fatal("edit rejected across a LID / phone number change of the same person")
 	}
-	// Private chat: the peer is the only other sender, whatever shape its id has.
+	// A mapping row written with a device suffix (as the bridge did until 15 Dec 2026).
+	if err := store.StoreMessage("E4", chat, "333@lid", "a", ts, false, "", "", "", nil, nil, nil, 0); err != nil {
+		t.Fatal(err)
+	}
+	if err := store.StoreLIDMapping("333:12@lid", "40700000010:12@s.whatsapp.net", "test"); err != nil {
+		t.Fatal(err)
+	}
+	if n, _ := store.UpdateMessageContent("E4", chat, "40700000010", false, "b"); n != 1 {
+		t.Fatal("edit rejected: mapping row with a device suffix not matched")
+	}
+	// status@broadcast holds statuses of many people under one chat: sender is checked.
+	statusChat := "status@broadcast"
+	if err := store.StoreChat(statusChat, "s", ts); err != nil {
+		t.Fatal(err)
+	}
+	if err := store.StoreMessage("S1", statusChat, "40700000011", "al Alicei", ts, false, "", "", "", nil, nil, nil, 0); err != nil {
+		t.Fatal(err)
+	}
+	if n, _ := store.UpdateMessageContent("S1", statusChat, "40700000012", false, "fals"); n != 0 {
+		t.Fatal("another contact edited someone's status")
+	}
+	// One-to-one chat: the peer is the only other sender, whatever shape its id has.
 	peer := "40700000003@s.whatsapp.net"
 	if err := store.StoreChat(peer, "p", ts); err != nil {
 		t.Fatal(err)
