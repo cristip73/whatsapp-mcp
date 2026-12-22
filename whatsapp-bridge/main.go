@@ -1672,17 +1672,8 @@ func handleMessage(client *whatsmeow.Client, messageStore *MessageStore, sched *
 		return
 	}
 
-	// An edit of a scheduled message that is being revealed right now, or whose reveal is
-	// queued: let it finish, otherwise the edit finds no row and the original text is
-	// stored after it.
-	if pm := msg.Message.GetProtocolMessage(); sched != nil && pm != nil && pm.GetType() == waProto.ProtocolMessage_MESSAGE_EDIT {
-		sched.waitForReveal(pm.GetKey().GetID(), msg.Info.Chat.String())
-		// Still sealed (its key has not come yet): keep the edit for the reveal.
-		if sched.holdEdit(msg) {
-			storeLIDMappingsFromEvent(client, messageStore, msg.Info.MessageSource, logger)
-			return
-		}
-	}
+	// An edit of a scheduled message that is still sealed finds no row and is dropped below
+	// ("message not in the database"): the reveal then stores the text from before the edit.
 
 	_, _ = processMessage(client, messageStore, msg, logger)
 
@@ -1754,7 +1745,7 @@ func processMessage(client *whatsmeow.Client, messageStore *MessageStore, msg *e
 		switch {
 		case err != nil:
 			logger.Warnf("Failed to apply edit to message %s in %s: %v", targetID, chatJID, err)
-			return false, err // an edit kept for a scheduled message is tried again (applyHeldEdits)
+			return false, err
 		case n == 0:
 			logger.Infof("Edit for message %s in %s not applied: message not in the database, sent by someone else, or older than the edit already applied", targetID, chatJID)
 		default:
@@ -3332,10 +3323,9 @@ func main() {
 	}
 	defer messageStore.Close()
 
-	// Scheduled messages: reveal keys and posts arrive as events (fork of whatsmeow, see
-	// scheduled.go). The logger tap only writes diagnostic lines.
+	// Scheduled messages: reveal keys and posts arrive as whatsmeow events (see scheduled.go).
 	sched := newScheduledHandler(messageStore, logger)
-	client := whatsmeow.NewClient(deviceStore, sched.tap(clientLog))
+	client := whatsmeow.NewClient(deviceStore, clientLog)
 	if client == nil {
 		logger.Errorf("Failed to create WhatsApp client")
 		return
@@ -3376,7 +3366,6 @@ func main() {
 
 		case *events.Connected:
 			logger.Infof("Connected to WhatsApp")
-			sched.checkTap()
 			go sched.retryPending()
 
 		case *events.LoggedOut:
@@ -3725,16 +3714,9 @@ func handleHistorySync(client *whatsmeow.Client, messageStore *MessageStore, sch
 					continue
 				}
 
-				// One of our own scheduled messages, not posted yet: the phone sends it in
-				// clear, with the reveal key next to it (WAWebParseWebMessageInfoApi). Hold
-				// it until the server posts it instead of storing it as sent.
-				if sched != nil && msg.Message.GetKey().GetFromMe() && client.Store.ID != nil {
-					if meta := msg.Message.GetScheduledMessageMetadata(); meta != nil && sched.historyOwnPending(
-						chatJID, msg.Message.GetKey().GetID(), client.Store.ID.ToNonAD().String(),
-						msg.Message.Message, meta.GetRevealKeyID(), meta.GetRevealKey(), int64(meta.GetScheduledTime())) {
-						continue
-					}
-				}
+				// One of our own scheduled messages, not posted yet, comes here in clear
+				// (with ScheduledMessageMetadata) and is stored like any other, i.e. before
+				// it is actually sent. Rare: a history sync while a message is waiting.
 
 				// Extract text content
 				content := extractTextContent(msg.Message.Message)

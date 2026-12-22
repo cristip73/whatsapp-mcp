@@ -1,21 +1,20 @@
 package main
 
 import (
+	"context"
 	"crypto/aes"
 	"crypto/cipher"
 	"encoding/base64"
-	"encoding/hex"
-	"encoding/json"
 	"fmt"
 	"strings"
-	"sync"
 	"testing"
 	"time"
 
+	"go.mau.fi/whatsmeow"
 	waBinary "go.mau.fi/whatsmeow/binary"
 	waProto "go.mau.fi/whatsmeow/binary/proto"
-	"go.mau.fi/whatsmeow/proto/waCommon"
 	"go.mau.fi/whatsmeow/proto/waE2E"
+	waStore "go.mau.fi/whatsmeow/store"
 	"go.mau.fi/whatsmeow/types"
 	"go.mau.fi/whatsmeow/types/events"
 	waLog "go.mau.fi/whatsmeow/util/log"
@@ -44,12 +43,13 @@ type schedFixture struct {
 	t     *testing.T
 	h     *scheduledHandler
 	store *MessageStore
-	key   []byte
-	iv    []byte
+	// client is a whatsmeow client that is never connected: notifications are parsed by
+	// whatsmeow's own code and reach the handler as events, as in the bridge.
+	client *whatsmeow.Client
+	key    []byte
+	iv     []byte
 	// failStore makes the next reveals fail the way a locked database does.
 	failStore bool
-	// failEdits does the same for edits only.
-	failEdits bool
 }
 
 func newSchedFixture(t *testing.T) *schedFixture {
@@ -61,6 +61,15 @@ func newSchedFixture(t *testing.T) *schedFixture {
 	t.Cleanup(func() { store.Close() })
 	h := newScheduledHandler(store, waLog.Noop)
 	fx := &schedFixture{t: t, h: h, store: store, key: make([]byte, 32), iv: []byte("123456789012")}
+	fx.client = whatsmeow.NewClient(waStore.NoopDevice, waLog.Noop)
+	fx.client.AddEventHandler(func(evt any) {
+		switch v := evt.(type) {
+		case *events.ScheduledMessageReveal:
+			h.revealEvent(v)
+		case *events.ScheduledMessagePost:
+			h.postEvent(v)
+		}
+	})
 	// Same storing as processMessage, without the client-dependent chat name lookup.
 	h.process = func(evt *events.Message) (bool, error) {
 		if fx.failStore {
@@ -69,14 +78,6 @@ func newSchedFixture(t *testing.T) *schedFixture {
 		chat := evt.Info.Chat.String()
 		if inner := evt.Message.GetAssociatedChildMessage().GetMessage(); inner != nil {
 			evt.Message = inner
-		}
-		if pm := evt.Message.GetProtocolMessage(); pm.GetType() == waProto.ProtocolMessage_MESSAGE_EDIT {
-			if fx.failEdits {
-				return false, fmt.Errorf("database is locked")
-			}
-			_, err := store.UpdateMessageContent(pm.GetKey().GetID(), chat, evt.Info.Sender.ToNonAD().String(), evt.Info.IsFromMe,
-				extractTextContent(pm.GetEditedMessage()), pm.GetTimestampMS())
-			return false, err
 		}
 		content := extractTextContent(evt.Message)
 		mediaType, filename, url, mk, sha, encSha, length := extractMediaInfo(evt.Message, evt.Info.ID)
@@ -146,10 +147,15 @@ func (f *schedFixture) status(id string) string {
 	return s
 }
 
-// revealNode / postNode build the mex notification the way the server sends it.
+// revealNode / postNode build the mex notification the way the server sends it (the reveal
+// as captured live for tulir/whatsmeow#1402: rk in standard padded base64, st an integer).
 func revealNode(rkid string, key []byte, st string) *waBinary.Node {
-	payload := fmt.Sprintf(`{"data":{"xwa2_notify_scheduled_message_reveal":{"rkid":%q,"rk":%q,"chat_jid":"120363000000000001@g.us","st":%s}}}`,
-		rkid, base64.RawURLEncoding.EncodeToString(key), st)
+	return revealNodeWithKey(rkid, base64.StdEncoding.EncodeToString(key), st)
+}
+
+func revealNodeWithKey(rkid, rk, st string) *waBinary.Node {
+	payload := fmt.Sprintf(`{"data":{"xwa2_notify_scheduled_message_reveal":{"rkid":%q,"rk":%q,"chat_jid":"120363000000000001@g.us","sender_user_jid":"111222333@lid","st":%s}}}`,
+		rkid, rk, st)
 	return &waBinary.Node{
 		Tag:   "notification",
 		Attrs: waBinary.Attrs{"type": "mex", "from": types.NewJID("120363000000000001", types.GroupServer), "t": "1797000900"},
@@ -174,34 +180,10 @@ func postNode(rkid, status string) *waBinary.Node {
 	}
 }
 
-// deliver hands a mex notification to the handler as whatsmeow does: the JSON is decoded
-// into the event type (the fork's own parsing), then dispatched.
+// deliver hands a mex notification to whatsmeow, which parses it and dispatches the event.
 func (f *schedFixture) deliver(node *waBinary.Node) {
 	f.t.Helper()
-	update := node.GetChildByTag("update")
-	var wrapper struct {
-		Data struct {
-			Reveal *events.ScheduledMessageReveal `json:"xwa2_notify_scheduled_message_reveal"`
-			Post   *events.ScheduledMessagePost   `json:"xwa2_notify_scheduled_message_post"`
-		} `json:"data"`
-	}
-	if err := json.Unmarshal(update.Content.([]byte), &wrapper); err != nil {
-		f.t.Fatalf("mex payload: %v", err)
-	}
-	mex := events.MexNotificationData{
-		Timestamp: node.AttrGetter().OptionalUnixTime("t"),
-		OpName:    update.AttrGetter().OptionalString("op_name"),
-	}
-	switch {
-	case wrapper.Data.Reveal != nil:
-		wrapper.Data.Reveal.Mex = mex
-		f.h.revealEvent(wrapper.Data.Reveal)
-	case wrapper.Data.Post != nil:
-		wrapper.Data.Post.Mex = mex
-		f.h.postEvent(wrapper.Data.Post)
-	default:
-		f.t.Fatal("not a scheduled-message notification")
-	}
+	f.client.DangerousInternals().HandleMexNotification(context.Background(), node)
 }
 
 func TestScheduledMessageThenKey(t *testing.T) {
@@ -239,7 +221,7 @@ func TestScheduledMessageThenKey(t *testing.T) {
 
 func TestScheduledKeyThenMessage(t *testing.T) {
 	f := newSchedFixture(t)
-	f.deliver(revealNode("rk-2", f.key, `"1797000900000"`)) // string, in milliseconds
+	f.deliver(revealNode("rk-2", f.key, "1797000900"))
 	f.flush()
 
 	evt := f.sealedEvent("MSG2", "rk-2", false, &waProto.Message{
@@ -253,7 +235,7 @@ func TestScheduledKeyThenMessage(t *testing.T) {
 		t.Fatalf("found=%v content=%q status=%s", found, content, f.status("MSG2"))
 	}
 	if ts.Unix() != 1797000900 {
-		t.Fatalf("timestamp = %d, want 1797000900 (milliseconds normalised)", ts.Unix())
+		t.Fatalf("timestamp = %d, want 1797000900", ts.Unix())
 	}
 }
 
@@ -261,12 +243,10 @@ func TestScheduledOwnMessageWaitsForPost(t *testing.T) {
 	f := newSchedFixture(t)
 	st := time.Now().Add(-time.Minute).Unix()
 
-	// Our own scheduled message: the stanza carries the key (here as hex), the payload is sealed.
+	// Our own scheduled message: the stanza carries the key, the payload is sealed.
 	own := f.sealedEvent("MSG3", "rk-3", true, &waProto.Message{Conversation: proto.String("al meu")})
-	own.Info.MsgMetaInfo = types.MsgMetaInfo{
-		ScheduledRevealKeyID: "rk-3",
-		ScheduledRevealKey:   []byte(hex.EncodeToString(f.key)),
-		ScheduledTime:        time.Unix(st, 0),
+	own.Info.MsgMetaInfo.ScheduledMessage = &types.ScheduledMessageMeta{
+		RevealKeyID: "rk-3", RevealKey: f.key, ScheduledTimestamp: time.Unix(st, 0),
 	}
 	f.h.messageArrived(own)
 	f.flush()
@@ -442,203 +422,6 @@ func TestScheduledRevokeByAdminBeatsQueuedReveal(t *testing.T) {
 	}
 }
 
-// An edit that reaches the handler while the reveal is only queued must find the row.
-func TestScheduledEditWaitsForQueuedReveal(t *testing.T) {
-	f := newSchedFixture(t)
-	evt := f.sealedEvent("MSG18", "rk-18", false, &waProto.Message{Conversation: proto.String("înainte")})
-	chat := evt.Info.Chat.String()
-	f.h.messageArrived(evt)
-	f.flush()
-	release := make(chan struct{})
-	f.h.enqueue(func() { <-release })
-	f.deliver(revealNode("rk-18", f.key, "1797000900"))
-	waited := make(chan struct{})
-	go func() { f.h.waitForReveal("MSG18", chat); close(waited) }()
-	select {
-	case <-waited:
-		t.Fatal("waitForReveal returned while the reveal was still queued")
-	case <-time.After(100 * time.Millisecond):
-	}
-	close(release)
-	<-waited
-	if n, err := f.store.UpdateMessageContent("MSG18", chat, testSenderJID, false, "după", 1); err != nil || n != 1 {
-		t.Fatalf("edit after waiting not applied: n=%d err=%v", n, err)
-	}
-}
-
-func editEvent(id, targetID, text string, sender types.JID, fromMe bool, editMS int64) *events.Message {
-	chat := types.NewJID("120363000000000001", types.GroupServer)
-	msg := &waProto.Message{ProtocolMessage: &waE2E.ProtocolMessage{
-		Type:          waE2E.ProtocolMessage_MESSAGE_EDIT.Enum(),
-		Key:           &waCommon.MessageKey{ID: proto.String(targetID)},
-		EditedMessage: &waProto.Message{Conversation: proto.String(text)},
-		TimestampMS:   proto.Int64(editMS),
-	}}
-	return &events.Message{
-		Info: types.MessageInfo{
-			MessageSource: types.MessageSource{Chat: chat, Sender: sender, IsFromMe: fromMe, IsGroup: true},
-			ID:            id,
-			Timestamp:     time.UnixMilli(editMS),
-		},
-		Message: msg, RawMessage: msg,
-	}
-}
-
-// An edit that comes before the reveal key (whatsmeow hands events over in stanza order,
-// so the key may still be behind it) is kept and applied when the message is revealed.
-func TestScheduledEditBeforeRevealIsApplied(t *testing.T) {
-	f := newSchedFixture(t)
-	sender := types.NewJID("111222333", types.HiddenUserServer)
-	f.h.messageArrived(f.sealedEvent("MSG20", "rk-20", false, &waProto.Message{Conversation: proto.String("înainte")}))
-	f.flush()
-
-	// A stranger's edit is kept too, and refused when applied; the sender's two edits win in order.
-	stranger := editEvent("EDIT0", "MSG20", "al altcuiva", types.NewJID("999", types.HiddenUserServer), false, 1_797_000_100_000)
-	first := editEvent("EDIT1", "MSG20", "după", sender, false, 1_797_000_200_000)
-	second := editEvent("EDIT2", "MSG20", "după a doua", sender, false, 1_797_000_300_000)
-	for _, e := range []*events.Message{stranger, first, second, second} { // the last one redelivered
-		f.h.waitForReveal("MSG20", e.Info.Chat.String())
-		if !f.h.holdEdit(e) {
-			t.Fatalf("edit %s of a sealed message not kept", e.Info.ID)
-		}
-	}
-	if _, _, _, found := f.stored("MSG20"); found {
-		t.Fatal("message visible before its key arrived")
-	}
-
-	f.deliver(revealNode("rk-20", f.key, "1797000900"))
-	f.flush()
-	content, _, _, found := f.stored("MSG20")
-	if !found || content != "după a doua" {
-		t.Fatalf("found=%v content=%q, want the last edit of the sender", found, content)
-	}
-	var n int
-	if err := f.store.db.QueryRow(`SELECT COUNT(*) FROM scheduled_edits`).Scan(&n); err != nil || n != 0 {
-		t.Fatalf("kept edits left behind: %d (err %v)", n, err)
-	}
-
-	// Once revealed, edits take the normal road.
-	if f.h.holdEdit(editEvent("EDIT3", "MSG20", "x", sender, false, 1_797_000_400_000)) {
-		t.Fatal("kept an edit of a message that is already revealed")
-	}
-	// Not a scheduled message at all.
-	if f.h.holdEdit(editEvent("EDIT4", "OTHER", "x", sender, false, 1_797_000_400_000)) {
-		t.Fatal("kept an edit of an ordinary message")
-	}
-}
-
-// An edit the database refused is not thrown away: it is applied on the next connect.
-func TestScheduledKeptEditSurvivesStoreFailure(t *testing.T) {
-	f := newSchedFixture(t)
-	sender := types.NewJID("111222333", types.HiddenUserServer)
-	f.h.messageArrived(f.sealedEvent("MSG23", "rk-23", false, &waProto.Message{Conversation: proto.String("înainte")}))
-	f.flush()
-	if !f.h.holdEdit(editEvent("EDIT6", "MSG23", "după", sender, false, 1_797_000_200_000)) {
-		t.Fatal("edit not kept")
-	}
-	f.failEdits = true
-	f.deliver(revealNode("rk-23", f.key, "1797000900"))
-	f.flush()
-	if content, _, _, found := f.stored("MSG23"); !found || content != "înainte" {
-		t.Fatalf("found=%v content=%q", found, content)
-	}
-	var n int
-	if err := f.store.db.QueryRow(`SELECT COUNT(*) FROM scheduled_edits`).Scan(&n); err != nil || n != 1 {
-		t.Fatalf("the refused edit was dropped: %d left (err %v)", n, err)
-	}
-	f.failEdits = false
-	f.h.retryPending() // next connect
-	if content, _, _, _ := f.stored("MSG23"); content != "după" {
-		t.Fatalf("content = %q after the retry, want the edit", content)
-	}
-	if err := f.store.db.QueryRow(`SELECT COUNT(*) FROM scheduled_edits`).Scan(&n); err != nil || n != 0 {
-		t.Fatalf("applied edit left behind: %d (err %v)", n, err)
-	}
-}
-
-// The message reaches messages through a history sync (text from before the edit): the
-// kept edit is applied there too.
-func TestScheduledKeptEditAppliedWhenMaterializedByHistory(t *testing.T) {
-	f := newSchedFixture(t)
-	sender := types.NewJID("111222333", types.HiddenUserServer)
-	evt := f.sealedEvent("MSG24", "rk-24", false, &waProto.Message{Conversation: proto.String("înainte")})
-	chat := evt.Info.Chat.String()
-	f.h.messageArrived(evt)
-	f.flush()
-	if !f.h.holdEdit(editEvent("EDIT7", "MSG24", "după", sender, false, 1_797_000_200_000)) {
-		t.Fatal("edit not kept")
-	}
-	if err := f.store.StoreChat(chat, chat, evt.Info.Timestamp); err != nil {
-		t.Fatal(err)
-	}
-	if err := f.store.StoreMessage("MSG24", chat, sender.User, "înainte", evt.Info.Timestamp, false, "", "", "", nil, nil, nil, 0); err != nil {
-		t.Fatal(err)
-	}
-	f.h.materialized("MSG24", chat)
-	if content, _, _, _ := f.stored("MSG24"); content != "după" {
-		t.Fatalf("content = %q, want the kept edit", content)
-	}
-	var n int
-	if err := f.store.db.QueryRow(`SELECT COUNT(*) FROM scheduled_edits`).Scan(&n); err != nil || n != 0 {
-		t.Fatalf("kept edit left behind: %d (err %v)", n, err)
-	}
-}
-
-// History sync stored the message, the bridge stopped before recording it, and the key
-// never came: the kept edit is still applied on the next connect.
-func TestScheduledKeptEditAppliedAfterInterruptedHistorySync(t *testing.T) {
-	f := newSchedFixture(t)
-	sender := types.NewJID("111222333", types.HiddenUserServer)
-	evt := f.sealedEvent("MSG25", "rk-25", false, &waProto.Message{Conversation: proto.String("înainte")})
-	chat := evt.Info.Chat.String()
-	f.h.messageArrived(evt)
-	// A second sealed message, with a kept edit but not stored anywhere: must stay pending.
-	f.h.messageArrived(f.sealedEvent("MSG26", "rk-26", false, &waProto.Message{Conversation: proto.String("x")}))
-	f.flush()
-	for id, target := range map[string]string{"EDIT8": "MSG25", "EDIT9": "MSG26"} {
-		if !f.h.holdEdit(editEvent(id, target, "după", sender, false, 1_797_000_200_000)) {
-			t.Fatalf("edit of %s not kept", target)
-		}
-	}
-	if err := f.store.StoreChat(chat, chat, evt.Info.Timestamp); err != nil {
-		t.Fatal(err)
-	}
-	if err := f.store.StoreMessage("MSG25", chat, sender.User, "înainte", evt.Info.Timestamp, false, "", "", "", nil, nil, nil, 0); err != nil {
-		t.Fatal(err)
-	}
-	// materialized never ran. Next connect:
-	f.h.retryPending()
-	if content, _, _, _ := f.stored("MSG25"); content != "după" {
-		t.Fatalf("content = %q, want the kept edit", content)
-	}
-	if got := f.status("MSG25"); got != schedStatusRevealed {
-		t.Fatalf("status = %s, want revealed", got)
-	}
-	if got := f.status("MSG26"); got != schedStatusPending {
-		t.Fatalf("a message that is not stored was marked %s", got)
-	}
-	var n int
-	if err := f.store.db.QueryRow(`SELECT COUNT(*) FROM scheduled_edits`).Scan(&n); err != nil || n != 1 {
-		t.Fatalf("kept edits = %d, want only the one still waiting (err %v)", n, err)
-	}
-}
-
-func TestScheduledCancelDropsKeptEdits(t *testing.T) {
-	f := newSchedFixture(t)
-	sender := types.NewJID("111222333", types.HiddenUserServer)
-	evt := f.sealedEvent("MSG21", "rk-21", false, &waProto.Message{Conversation: proto.String("x")})
-	f.h.messageArrived(evt)
-	f.flush()
-	if !f.h.holdEdit(editEvent("EDIT5", "MSG21", "y", sender, false, 1_797_000_200_000)) {
-		t.Fatal("edit not kept")
-	}
-	f.h.cancelled("MSG21", evt.Info.Chat.String(), testSenderJID, false, true)
-	var n int
-	if err := f.store.db.QueryRow(`SELECT COUNT(*) FROM scheduled_edits`).Scan(&n); err != nil || n != 0 {
-		t.Fatalf("kept edits survive a cancellation: %d (err %v)", n, err)
-	}
-}
-
 // The key of our own message is in the database when the event handler returns, without
 // waiting for the worker: whatsmeow does not deliver the stanza a second time.
 func TestScheduledOwnKeyStoredBeforeHandlerReturns(t *testing.T) {
@@ -647,7 +430,9 @@ func TestScheduledOwnKeyStoredBeforeHandlerReturns(t *testing.T) {
 	f.h.enqueue(func() { <-block }) // the worker is busy
 	defer close(block)
 	own := f.sealedEvent("MSG22", "rk-22", true, &waProto.Message{Conversation: proto.String("al meu")})
-	own.Info.MsgMetaInfo = types.MsgMetaInfo{ScheduledRevealKeyID: "rk-22", ScheduledRevealKey: f.key, ScheduledTime: time.Unix(1_797_000_900, 0)}
+	own.Info.MsgMetaInfo.ScheduledMessage = &types.ScheduledMessageMeta{
+		RevealKeyID: "rk-22", RevealKey: f.key, ScheduledTimestamp: time.Unix(1_797_000_900, 0),
+	}
 	f.h.messageArrived(own)
 	var keyLen int
 	var released bool
@@ -656,14 +441,6 @@ func TestScheduledOwnKeyStoredBeforeHandlerReturns(t *testing.T) {
 	}
 	if keyLen != 32 || released {
 		t.Fatalf("key_len=%d released=%v, want 32 and not released", keyLen, released)
-	}
-}
-
-func TestMexShapeHidesUnknownNames(t *testing.T) {
-	got := mexShape([]byte(`{"data":{"xwa2_notify_scheduled_message_reveal":{"rkid":"a","40712345678":"x","chat_jid":"123@secret.example"},"40799999999@lid":{"a":1}}}`))
-	want := "xwa2_notify_scheduled_message_reveal{chat_jid=string(len=18)[server=other], rkid=string(len=1), other_fields=1} other_names=1"
-	if got != want {
-		t.Fatalf("got  %s\nwant %s", got, want)
 	}
 }
 
@@ -680,37 +457,6 @@ func TestScheduledStoreFailureIsRetried(t *testing.T) {
 	f.h.retryPending()
 	if content, _, _, found := f.stored("MSG10"); !found || content != "revine" {
 		t.Fatalf("not stored on retry (status %s)", f.status("MSG10"))
-	}
-}
-
-func TestScheduledOwnPendingFromHistory(t *testing.T) {
-	f := newSchedFixture(t)
-	chat := "40700000002@s.whatsapp.net"
-	inner := &waProto.Message{Conversation: proto.String("mâine la 9")}
-	st := time.Now().Add(time.Hour).Unix()
-
-	if !f.h.historyOwnPending(chat, "MSG11", "40720000000@s.whatsapp.net", inner, "rk-11", f.key, st) {
-		t.Fatal("own pending scheduled message not held")
-	}
-	f.flush()
-	if _, _, _, found := f.stored("MSG11"); found {
-		t.Fatal("own scheduled message from history stored as sent before the post")
-	}
-	f.deliver(postNode("rk-11", "SUCCESS"))
-	f.flush()
-	content, _, fromMe, found := f.stored("MSG11")
-	if !found || content != "mâine la 9" || !fromMe {
-		t.Fatalf("found=%v content=%q from_me=%v status=%s", found, content, fromMe, f.status("MSG11"))
-	}
-
-	// Past its time but still carrying the metadata: not posted (failed or cancelled), so
-	// it is held too, never stored as sent.
-	if !f.h.historyOwnPending(chat, "MSG12", "40720000000@s.whatsapp.net", inner, "rk-12", f.key, time.Now().Add(-time.Hour).Unix()) {
-		t.Fatal("a scheduled message past its time was handed back to be stored as sent")
-	}
-	// Without a key: not a pending one, the caller stores it.
-	if f.h.historyOwnPending(chat, "MSG13", "40720000000@s.whatsapp.net", inner, "rk-13", nil, st) {
-		t.Fatal("held a message without a reveal key")
 	}
 }
 
@@ -752,122 +498,26 @@ func TestScheduledUnsupportedContentIsKept(t *testing.T) {
 	}
 }
 
-// captureLogger keeps what was logged, to check what the tap writes.
-type captureLogger struct {
-	waLog.Logger
-	mu    sync.Mutex
-	lines []string
-}
-
-func (c *captureLogger) Infof(msg string, args ...any) {
-	c.mu.Lock()
-	defer c.mu.Unlock()
-	c.lines = append(c.lines, fmt.Sprintf(msg, args...))
-}
-
-func (c *captureLogger) all() string {
-	c.mu.Lock()
-	defer c.mu.Unlock()
-	return strings.Join(c.lines, "\n")
-}
-
-func TestScheduledTapOnlyDescribes(t *testing.T) {
+// whatsmeow is strict about the reveal notification (rk in standard padded base64, 32 bytes).
+// One in another form never becomes an event: the message stays pending, payload kept, and
+// whatsmeow's log says why. This is what a format change on WhatsApp's side would look like.
+func TestScheduledRevealInAnotherFormatStaysPending(t *testing.T) {
 	f := newSchedFixture(t)
-	f.h.messageArrived(f.sealedEvent("MSG9", "rk-9", false, &waProto.Message{Conversation: proto.String("x")}))
+	for i := range f.key {
+		f.key[i] = byte(250 - i) // '-' and '_' in the URL alphabet
+	}
+	f.h.messageArrived(f.sealedEvent("FMT1", "rk-fmt", false, &waProto.Message{Conversation: proto.String("x")}))
+	f.deliver(revealNodeWithKey("rk-fmt", base64.RawURLEncoding.EncodeToString(f.key), "1797000900"))
+	f.deliver(revealNode("rk-fmt", f.key[:16], "1797000900"))
 	f.flush()
-	capture := &captureLogger{Logger: waLog.Noop}
-	f.h.logger = capture // from here on, only what the tap writes
-	logger := f.h.tap(waLog.Noop)
-
-	logger.Sub("Send").Debugf("%s", revealNode("rk-9", f.key, "1")) // not the Recv module
-	logger.Sub("Recv").Debugf("%s", "plain string")
-	logger.Sub("Recv").Debugf("%s", &waBinary.Node{Tag: "notification", Attrs: waBinary.Attrs{"type": "devices"}})
-	logger.Sub("Recv").Debugf("%s", &waBinary.Node{Tag: "notification", Attrs: waBinary.Attrs{"type": "mex"},
-		Content: []waBinary.Node{{Tag: "update", Attrs: waBinary.Attrs{"op_name": "NotificationNewsletterJoin"}, Content: []byte(`{"data":{}}`)}}})
-	logger.Sub("Recv").Debugf("%s", &waBinary.Node{Tag: "message", Attrs: waBinary.Attrs{"id": "X"},
-		Content: []waBinary.Node{{Tag: "meta", Attrs: waBinary.Attrs{"polltype": "creation"}}}})
-	// The real thing, through the tap: described, but the key is NOT taken from here.
-	logger.Sub("Recv").Debugf("%s", revealNode("rk-9", f.key, "1797000900"))
-	logger.Sub("Recv").Debugf("%s", postNode("rk-9", "SUCCESS"))
-	logger.Sub("Recv").Debugf("%s", &waBinary.Node{Tag: "message", Attrs: waBinary.Attrs{"id": "MSGSECRETID"},
-		Content: []waBinary.Node{{Tag: "meta", Attrs: waBinary.Attrs{"type": "scheduled_message", "st": "1797000900"},
-			Content: []waBinary.Node{{Tag: "key", Attrs: waBinary.Attrs{"rkid": "rk-9"}, Content: f.key}}}}})
+	if got := f.status("FMT1"); got != schedStatusPending {
+		t.Fatalf("status = %s, want pending", got)
+	}
+	// The same key in the expected form still opens it.
+	f.deliver(revealNode("rk-fmt", f.key, "1797000900"))
 	f.flush()
-
-	var n int
-	if err := f.store.db.QueryRow(`SELECT COUNT(*) FROM scheduled_keys`).Scan(&n); err != nil || n != 0 {
-		t.Fatalf("the tap stored keys: %d (err %v)", n, err)
-	}
-	if got := f.status("MSG9"); got != schedStatusPending {
-		t.Fatalf("the tap revealed a message: status = %s", got)
-	}
-	if f.h.nodesSeen.Load() == 0 {
-		t.Fatal("tap did not count the nodes")
-	}
-	logged := capture.all()
-	for _, want := range []string{
-		"raw mex NotificationScheduledMessageReveal: xwa2_notify_scheduled_message_reveal{chat_jid=string(len=23)[server=g.us], rk=string(len=43)[padding=false, url_chars=",
-		"rkid=string(len=4), st=number(10 chars, integer=true)}",
-		"raw mex NotificationScheduledMessagePost: xwa2_notify_scheduled_message_post{rkid=string(len=4), status=string(len=7)}",
-		"raw scheduled meta: <key> content_bytes=32 (bytes=true), rkid_len=4, st_digits=10",
-	} {
-		if !strings.Contains(logged, want) {
-			t.Fatalf("log is missing %q:\n%s", want, logged)
-		}
-	}
-	for _, secret := range []string{base64.RawURLEncoding.EncodeToString(f.key), "rk-9", "120363000000000001", "1797000900", "MSGSECRETID"} {
-		if strings.Contains(logged, secret) {
-			t.Fatalf("log shows a value (%q):\n%s", secret, logged)
-		}
-	}
-}
-
-func TestMexShapeVariants(t *testing.T) {
-	got := mexShape([]byte(`{"data":{"xwa2_notify_scheduled_message_reveal":{"rkid":"a","rk":"ab+/==","chat_jid":null,"st":"1797000900"}}}`))
-	want := "xwa2_notify_scheduled_message_reveal{chat_jid=null, rk=string(len=6)[padding=true, url_chars=false, std_chars=true], rkid=string(len=1), st=string(len=10)[numeric=true]}"
-	if got != want {
-		t.Fatalf("got  %s\nwant %s", got, want)
-	}
-	if got := mexShape([]byte(`not json`)); got != "unparsable (8 bytes)" {
-		t.Fatalf("got %s", got)
-	}
-}
-
-// The fork decodes the key leniently (padding optional, either alphabet) and takes the
-// scheduled time as a number or a string; a key of the wrong length is refused here.
-func TestScheduledRevealFormats(t *testing.T) {
-	key := make([]byte, 32)
-	for i := range key {
-		key[i] = byte(250 - i) // forces '-' / '_' vs '+' / '/' to differ between alphabets
-	}
-	i := 0
-	for name, enc := range map[string]*base64.Encoding{
-		"rawurl": base64.RawURLEncoding, "url": base64.URLEncoding, "rawstd": base64.RawStdEncoding, "std": base64.StdEncoding,
-	} {
-		for _, st := range []string{"1797000900", `"1797000900"`, "null"} {
-			i++
-			f := newSchedFixture(t)
-			f.key = key
-			id, rkid := fmt.Sprintf("FMT%d", i), fmt.Sprintf("rk-fmt-%d", i)
-			f.h.messageArrived(f.sealedEvent(id, rkid, false, &waProto.Message{Conversation: proto.String("x")}))
-			node := revealNode(rkid, key, st)
-			payload := strings.Replace(string(node.Content.([]waBinary.Node)[0].Content.([]byte)),
-				base64.RawURLEncoding.EncodeToString(key), enc.EncodeToString(key), 1)
-			node.Content.([]waBinary.Node)[0].Content = []byte(payload)
-			f.deliver(node)
-			f.flush()
-			if got := f.status(id); got != schedStatusRevealed {
-				t.Fatalf("%s, st=%s: status = %s", name, st, got)
-			}
-		}
-	}
-
-	f := newSchedFixture(t)
-	f.h.messageArrived(f.sealedEvent("SHORT", "rk-short", false, &waProto.Message{Conversation: proto.String("x")}))
-	f.deliver(revealNode("rk-short", key[:16], "1797000900"))
-	f.flush()
-	if got := f.status("SHORT"); got != schedStatusPending {
-		t.Fatalf("a 16-byte key was used: status = %s", got)
+	if got := f.status("FMT1"); got != schedStatusRevealed {
+		t.Fatalf("status = %s, want revealed", got)
 	}
 }
 
